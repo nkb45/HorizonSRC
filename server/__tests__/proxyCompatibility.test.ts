@@ -175,6 +175,45 @@ test('rewriteBrowserHtmlDocument handles comma URLs in srcset, SVG use fragments
   assert.ok(res.html.includes('MutationObserver'));
   assert.ok(res.html.includes('Element.prototype.setAttribute'));
   assert.ok(res.html.includes('serviceWorker'));
+  assert.ok(res.html.includes('CSSStyleSheet.prototype.insertRule'));
+});
+
+test('rewriteBrowserHtmlDocument preserves React SSR form DOM structure, tracks script orig src, and avoids /browser/ chunk false-positives', () => {
+  const html = `<!doctype html>
+  <html>
+    <head>
+      <script src="https://cdn.example.com/assets/public/app-bundle-abc.min.js"></script>
+    </head>
+    <body>
+      <div id="app-root">
+        <form action="/search" method="get"><input name="q" /><button type="submit">Go</button></form>
+      </div>
+      <script src="/browser/828-chunk.min.js"></script>
+    </body>
+  </html>`;
+
+  const res = rewriteBrowserHtmlDocument(html, {
+    baseUrl: 'https://example.com/items/123',
+    sessionId: 'sess-react',
+    tabId: 'tab-r',
+    proxyOrigin: 'https://proxy.example.net',
+    encryptTargetUrl: (u) => `ENC(${u})`,
+  });
+
+  // 1. Original CDN script URL preserved for Webpack publicPath resolution
+  assert.ok(
+    res.html.includes('data-horizon-orig-src="https://cdn.example.com/assets/public/app-bundle-abc.min.js"')
+  );
+  // 2. Upstream path starting with /browser/ that is not a Horizon endpoint must still be proxied
+  assert.ok(
+    res.html.includes('/browser/asset?bsid=sess-react&amp;u=ENC%28https%3A%2F%2Fexample.com%2Fbrowser%2F828-chunk.min.js%29')
+  );
+  // 3. SSR <form> keeps exact child nodes (no injected hidden inputs that cause React #418 hydration mismatch)
+  assert.ok(!res.html.includes('<input type="hidden" name="bsid"'));
+  assert.ok(res.html.includes('data-horizon-action="https://example.com/search"'));
+  // 4. Non-throwing sandbox & dynamic CSS hooks present
+  assert.ok(res.html.includes('MessageEvent.prototype'));
+  assert.ok(res.html.includes("Object.defineProperty(window, 'caches'"));
 });
 
 test('validateWebSocketUrl enforces ws/wss schemes, blocks SSRF targets, credentials, and disallowed ports', () => {

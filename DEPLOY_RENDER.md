@@ -21,12 +21,12 @@ HorizonSRC runs three independent modes inside a single Node.js + Express + WebS
 | `PORT` | `10000` (Render) | HTTP/WebSocket listen port |
 | `NODE_ENV` | `production` | Serves built Vite `dist/` assets |
 | `REQUIRE_HTTPS` | `true` | Enforce HTTPS in production |
-| `HEADLESS_ENABLED` | `true` | Enable/disable Headless browser mode |
-| `HEADLESS_DEFAULT_ENGINE` | `chromium` | Default engine (`chromium`, `firefox`, or `webkit`); strictly 1 engine runs at a time |
-| `HEADLESS_NO_SANDBOX` | `false` | Keep sandbox ON; set `true` only if host blocks user namespaces |
+| `HEADLESS_ENABLED` | `true` | Enable/disable Headless browser mode (`chromium` / `obscura`) |
+| `HEADLESS_DEFAULT_ENGINE` | `chromium` | Default engine (`chromium` or `obscura`); strictly 1 engine runs at a time |
+| `OBSCURA_STEALTH` | `true` | Enable anti-fingerprinting & tracker blocking for Obscura |
+| `OBSCURA_BINARY_PATH` | (auto) | Optional custom Obscura binary path |
+| `HEADLESS_NO_SANDBOX` | `false` | Keep sandbox ON for Chromium; set `true` only if host blocks user namespaces |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` | (auto) | Optional custom Chromium binary path |
-| `PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH` | (auto) | Optional custom Firefox binary path |
-| `PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH` | (auto) | Optional custom WebKit binary path |
 | `HEADLESS_MAX_SESSIONS` | `1` | Concurrent isolated BrowserContexts |
 | `HEADLESS_MAX_TABS_PER_SESSION` | `2` | Max open tabs per session |
 | `HEADLESS_IDLE_TTL_MS` | `300000` | Idle session cleanup (ms) |
@@ -36,8 +36,6 @@ HorizonSRC runs three independent modes inside a single Node.js + Express + WebS
 | `HEADLESS_BLOCK_HEAVY_MEDIA` | `true` | Default media blocking to save RAM/bandwidth |
 | `HEADLESS_SCREENCAST_QUALITY` | `62` | JPEG frame quality (1–100) |
 
-### Optional Multiple Browser Engines
-By default `Dockerfile` installs only `chromium` to keep image size small. To enable **Firefox** and **WebKit** in Render, set the Docker build argument `PLAYWRIGHT_BROWSERS="chromium firefox webkit"`. Only **1 engine is allowed to run in memory at a time** (switching closes the previous engine first). Chromium uses CDP `startScreencast`; Firefox and WebKit use bounded JPEG screenshot polling.
 
 ## Verification Status Note
 The Dockerfile, `render.yaml`, `/api/health`, REST/WS endpoints, and Playwright Chromium integration were implemented and tested **locally in this container** — **they have NOT been live-deployed or verified on Render infrastructure yet**.

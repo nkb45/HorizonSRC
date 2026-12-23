@@ -20,14 +20,22 @@ export interface BrowserHtmlRewriteResult {
   title: string;
 }
 
+const SAFE_QUERY_VALUE_RE = /^[A-Za-z0-9_.-]+$/;
+function encodeQueryVal(value: string): string {
+  if (SAFE_QUERY_VALUE_RE.test(value)) return value;
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
 function buildBrowserPageUrl(
   sessionId: string,
   tabId: string,
   encryptedToken: string
 ): string {
-  const params = new URLSearchParams({ bsid: sessionId, u: encryptedToken });
-  if (tabId) params.set('btab', tabId);
-  return `/browser/page?${params.toString()}`;
+  const base = `/browser/page?bsid=${encodeQueryVal(sessionId)}&u=${encodeQueryVal(encryptedToken)}`;
+  return tabId ? `${base}&btab=${encodeQueryVal(tabId)}` : base;
 }
 
 function buildBrowserFormUrl(
@@ -35,19 +43,8 @@ function buildBrowserFormUrl(
   tabId: string,
   encryptedToken: string
 ): string {
-  const params = new URLSearchParams({ bsid: sessionId, u: encryptedToken });
-  if (tabId) params.set('btab', tabId);
-  return `/browser/form?${params.toString()}`;
-}
-
-function buildBrowserAssetUrl(sessionId: string, encryptedToken: string): string {
-  const params = new URLSearchParams({ bsid: sessionId, u: encryptedToken });
-  return `/browser/asset?${params.toString()}`;
-}
-
-function buildBrowserDownloadUrl(sessionId: string, encryptedToken: string): string {
-  const params = new URLSearchParams({ bsid: sessionId, u: encryptedToken });
-  return `/browser/download?${params.toString()}`;
+  const base = `/browser/form?bsid=${encodeQueryVal(sessionId)}&u=${encodeQueryVal(encryptedToken)}`;
+  return tabId ? `${base}&btab=${encodeQueryVal(tabId)}` : base;
 }
 
 /**
@@ -205,11 +202,72 @@ function buildRuntimeShimScript(cfg: {
       } catch (_e2) {}
     }
 
+    // Safely handle sandboxed opaque-origin throws on caches, navigator.serviceWorker, and MessageEvent.origin
+    try {
+      void window.caches;
+    } catch (_eCaches) {
+      try {
+        Object.defineProperty(window, 'caches', {
+          configurable: true,
+          enumerable: true,
+          get: function() { return undefined; }
+        });
+      } catch (_eCaches2) {}
+    }
+
+    var swStub = {
+      controller: null,
+      ready: new Promise(function(){}),
+      register: function() {
+        return Promise.reject(new DOMException('Service Worker is not supported inside the Horizon proxy sandbox.', 'SecurityError'));
+      },
+      getRegistration: function() { return Promise.resolve(undefined); },
+      getRegistrations: function() { return Promise.resolve([]); },
+      startMessages: function() {},
+      addEventListener: function() {},
+      removeEventListener: function() {},
+      dispatchEvent: function() { return false; }
+    };
+    try {
+      Object.defineProperty(navigator, 'serviceWorker', {
+        configurable: true,
+        enumerable: true,
+        get: function() { return swStub; }
+      });
+    } catch (_eSw1) {
+      try {
+        if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+          Object.defineProperty(Navigator.prototype, 'serviceWorker', {
+            configurable: true,
+            enumerable: true,
+            get: function() { return swStub; }
+          });
+        }
+      } catch (_eSw2) {}
+    }
+
+    try {
+      if (typeof MessageEvent !== 'undefined' && MessageEvent.prototype) {
+        var meOriginDesc = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'origin');
+        if (meOriginDesc && meOriginDesc.get && meOriginDesc.configurable) {
+          Object.defineProperty(MessageEvent.prototype, 'origin', {
+            configurable: true,
+            enumerable: meOriginDesc.enumerable,
+            get: function() {
+              var raw = meOriginDesc.get.call(this);
+              return raw === 'null' ? 'https://sandbox.invalid' : raw;
+            }
+          });
+        }
+      }
+    } catch (_eMe) {}
+
+    var PROXY_ENDPOINT_RE = /^\\/(?:browser\\/(?:page|asset|resolve|form|download|fetch|events|ws)|proxy(?:\\/asset)?)(?:[?#]|$)/i;
     function isProxyPath(urlStr) {
       if (!urlStr) return true;
-      var s = String(urlStr);
-      if (s.indexOf('/browser/') === 0 || s.indexOf('/proxy/') === 0) return true;
-      if (ORIGIN && (s.indexOf(ORIGIN + '/browser/') === 0 || s.indexOf(ORIGIN + '/proxy/') === 0)) return true;
+      var s = String(urlStr).trim();
+      if (PROXY_ENDPOINT_RE.test(s)) return true;
+      if (ORIGIN && s.indexOf(ORIGIN + '/') === 0 && PROXY_ENDPOINT_RE.test(s.slice(ORIGIN.length))) return true;
       if (PROXY_WS_ORIGIN && s.indexOf(PROXY_WS_ORIGIN + '/browser/ws') === 0) return true;
       return false;
     }
@@ -221,6 +279,9 @@ function buildRuntimeShimScript(cfg: {
         if (!s || s.charAt(0) === '#') return null;
         if (/^(javascript|vbscript|data|blob|about|mailto|tel|sms):/i.test(s)) return null;
         if (isProxyPath(s)) return null;
+        if (ORIGIN && s.indexOf(ORIGIN + '/') === 0) {
+          s = s.slice(ORIGIN.length);
+        }
         var abs = new URL(s, CFG.baseUrl).toString();
         if (/^https?:\\/\\//i.test(abs)) return abs;
       } catch (_e) {}
@@ -249,7 +310,8 @@ function buildRuntimeShimScript(cfg: {
       var sep = PROXY_RESOLVE_URL + '?bsid=' + encodeURIComponent(CFG.sessionId) +
         '&kind=' + encodeURIComponent(kind) +
         '&url=' + encodeURIComponent(basePart);
-      if (kind === 'page' && CFG.tabId) sep += '&btab=' + encodeURIComponent(CFG.tabId);
+      if (kind === 'asset' || kind === 'download') sep += '&direct=1';
+      else if (kind === 'page' && CFG.tabId) sep += '&btab=' + encodeURIComponent(CFG.tabId);
       return sep + fragPart;
     }
 
@@ -837,12 +899,21 @@ function buildRuntimeShimScript(cfg: {
       };
     };
 
-    // 6. Intercept dynamic setAttribute / setAttributeNS for URL-bearing attributes
+    // 6. Intercept dynamic setAttribute / setAttributeNS for URL-bearing attributes & dynamic CSS
     var ASSET_ATTRS = { src: 1, poster: 1, data: 1, 'data-src': 1 };
     var PAGE_ATTRS = { href: 1, formaction: 1 };
+    var scriptOrigSrcMap = typeof WeakMap === 'function' ? new WeakMap() : null;
 
     function rewriteCssInline(val) {
-      return String(val || '').replace(/url\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)"'\\s]+))\\s*\\)/gi, function(m, dq, sq, bare){
+      var s = String(val || '');
+      if (s.indexOf('url(') === -1 && s.indexOf('@import') === -1) return s;
+      s = s.replace(/@import\\s+(["'])([^"']+)\\1/gi, function(m, q, rawPath){
+        if (!rawPath || isProxyPath(rawPath) || /^data:/i.test(rawPath)) return m;
+        var abs = resolveUpstream(rawPath);
+        if (!abs) return '/* blocked-import */';
+        return '@import ' + q + makeResolveUrl('asset', abs) + q;
+      });
+      return s.replace(/url\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)"'\\s]+))\\s*\\)/gi, function(m, dq, sq, bare){
         var raw = (dq || sq || bare || '').trim();
         if (!raw || raw.charAt(0) === '#' || isProxyPath(raw) || /^data:/i.test(raw)) return m;
         var abs = resolveUpstream(raw);
@@ -879,6 +950,10 @@ function buildRuntimeShimScript(cfg: {
       }
       if (ASSET_ATTRS[lower]) {
         if (tag === 'IFRAME' || tag === 'FRAME') return makeResolveUrl('page', valStr);
+        if (tag === 'SCRIPT' && lower === 'src') {
+          var absScript = resolveUpstream(valStr);
+          if (absScript && scriptOrigSrcMap) scriptOrigSrcMap.set(el, absScript);
+        }
         return makeResolveUrl('asset', valStr);
       }
       if (PAGE_ATTRS[lower]) {
@@ -890,6 +965,10 @@ function buildRuntimeShimScript(cfg: {
         return makeResolveUrl('asset', valStr);
       }
       if (lower === 'action' && tag === 'FORM') {
+        var absForm = resolveUpstream(valStr);
+        if (absForm && el.setAttribute) {
+          OrigSetAttr.call(el, 'data-horizon-action', absForm);
+        }
         return makeResolveUrl('page', valStr);
       }
       return valStr;
@@ -906,7 +985,7 @@ function buildRuntimeShimScript(cfg: {
       };
     }
 
-    // 7. Intercept common property setters (.src, .href, .srcset, .poster, .action)
+    // 7. Intercept common property setters (.src, .href, .srcset, .poster, .action) & preserve original script.src for Webpack publicPath
     function patchUrlProp(ctor, prop, kindFn) {
       if (!ctor || !ctor.prototype) return;
       var desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
@@ -927,7 +1006,39 @@ function buildRuntimeShimScript(cfg: {
     }
     patchUrlProp(typeof HTMLImageElement !== 'undefined' ? HTMLImageElement : null, 'src', 'asset');
     patchUrlProp(typeof HTMLImageElement !== 'undefined' ? HTMLImageElement : null, 'srcset', 'srcset');
-    patchUrlProp(typeof HTMLScriptElement !== 'undefined' ? HTMLScriptElement : null, 'src', 'asset');
+    if (typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype) {
+      var scriptSrcDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+      if (scriptSrcDesc && scriptSrcDesc.get && scriptSrcDesc.set && scriptSrcDesc.configurable) {
+        Object.defineProperty(HTMLScriptElement.prototype, 'src', {
+          configurable: true,
+          enumerable: scriptSrcDesc.enumerable,
+          get: function() {
+            if (scriptOrigSrcMap && scriptOrigSrcMap.has(this)) {
+              return scriptOrigSrcMap.get(this);
+            }
+            if (this.getAttribute) {
+              var origAttr = this.getAttribute('data-horizon-orig-src');
+              if (origAttr) return origAttr;
+            }
+            return scriptSrcDesc.get.call(this);
+          },
+          set: function(val) {
+            if (typeof val === 'string') {
+              if (!val) {
+                if (scriptOrigSrcMap) scriptOrigSrcMap.delete(this);
+                return scriptSrcDesc.set.call(this, val);
+              }
+              if (!isProxyPath(val)) {
+                var absScript = resolveUpstream(val);
+                if (absScript && scriptOrigSrcMap) scriptOrigSrcMap.set(this, absScript);
+                return scriptSrcDesc.set.call(this, makeResolveUrl('asset', val));
+              }
+            }
+            return scriptSrcDesc.set.call(this, val);
+          }
+        });
+      }
+    }
     patchUrlProp(typeof HTMLLinkElement !== 'undefined' ? HTMLLinkElement : null, 'href', 'asset');
     patchUrlProp(typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : null, 'src', 'page');
     patchUrlProp(typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement : null, 'src', 'asset');
@@ -938,21 +1049,123 @@ function buildRuntimeShimScript(cfg: {
       return el && el.hasAttribute && el.hasAttribute('download') ? 'download' : 'page';
     });
 
+    // 7b. Rewrite dynamic CSS rules & inline style declarations (e.g. Emotion/CSS-in-JS insertRule)
+    try {
+      if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype) {
+        if (typeof CSSStyleSheet.prototype.insertRule === 'function') {
+          var origInsertRule = CSSStyleSheet.prototype.insertRule;
+          CSSStyleSheet.prototype.insertRule = function(rule, index) {
+            var nextRule = typeof rule === 'string' ? rewriteCssInline(rule) : rule;
+            return index !== undefined ? origInsertRule.call(this, nextRule, index) : origInsertRule.call(this, nextRule);
+          };
+        }
+        if (typeof CSSStyleSheet.prototype.replaceSync === 'function') {
+          var origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+          CSSStyleSheet.prototype.replaceSync = function(text) {
+            return origReplaceSync.call(this, typeof text === 'string' ? rewriteCssInline(text) : text);
+          };
+        }
+        if (typeof CSSStyleSheet.prototype.replace === 'function') {
+          var origReplace = CSSStyleSheet.prototype.replace;
+          CSSStyleSheet.prototype.replace = function(text) {
+            return origReplace.call(this, typeof text === 'string' ? rewriteCssInline(text) : text);
+          };
+        }
+      }
+      if (typeof CSSStyleDeclaration !== 'undefined' && CSSStyleDeclaration.prototype) {
+        if (typeof CSSStyleDeclaration.prototype.setProperty === 'function') {
+          var origSetProp = CSSStyleDeclaration.prototype.setProperty;
+          CSSStyleDeclaration.prototype.setProperty = function(prop, val, priority) {
+            var nextVal = typeof val === 'string' ? rewriteCssInline(val) : val;
+            return origSetProp.call(this, prop, nextVal, priority);
+          };
+        }
+        var cssTextDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');
+        if (cssTextDesc && cssTextDesc.set && cssTextDesc.get && cssTextDesc.configurable) {
+          Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', {
+            configurable: true,
+            enumerable: cssTextDesc.enumerable,
+            get: function() { return cssTextDesc.get.call(this); },
+            set: function(val) {
+              return cssTextDesc.set.call(this, typeof val === 'string' ? rewriteCssInline(val) : val);
+            }
+          });
+        }
+      }
+      if (typeof Node !== 'undefined' && Node.prototype) {
+        var origAppendChild = Node.prototype.appendChild;
+        var origInsertBefore = Node.prototype.insertBefore;
+        var textContentDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+        if (typeof origAppendChild === 'function') {
+          Node.prototype.appendChild = function(child) {
+            if (this && this.tagName === 'STYLE' && child && child.nodeType === 3 && child.nodeValue) {
+              var rw = rewriteCssInline(child.nodeValue);
+              if (rw !== child.nodeValue) child.nodeValue = rw;
+            }
+            return origAppendChild.call(this, child);
+          };
+        }
+        if (typeof origInsertBefore === 'function') {
+          Node.prototype.insertBefore = function(child, ref) {
+            if (this && this.tagName === 'STYLE' && child && child.nodeType === 3 && child.nodeValue) {
+              var rw = rewriteCssInline(child.nodeValue);
+              if (rw !== child.nodeValue) child.nodeValue = rw;
+            }
+            return origInsertBefore.call(this, child, ref);
+          };
+        }
+        if (textContentDesc && textContentDesc.set && textContentDesc.get && textContentDesc.configurable) {
+          Object.defineProperty(Node.prototype, 'textContent', {
+            configurable: true,
+            enumerable: textContentDesc.enumerable,
+            get: function() { return textContentDesc.get.call(this); },
+            set: function(val) {
+              if (this && this.tagName === 'STYLE' && typeof val === 'string') {
+                return textContentDesc.set.call(this, rewriteCssInline(val));
+              }
+              return textContentDesc.set.call(this, val);
+            }
+          });
+        }
+      }
+    } catch (_eCssHook) {}
+
     // 8. MutationObserver to rewrite dynamically injected HTML nodes without infinite loops
+    var TARGET_ATTR_MAP = {
+      src: 1, href: 1, srcset: 1, 'data-src': 1, 'data-srcset': 1,
+      poster: 1, data: 1, formaction: 1, style: 1
+    };
     function sanitizeAndRewriteElement(el) {
       if (!el || el.nodeType !== 1) return;
       if (rewrittenNodes && rewrittenNodes.has(el)) return;
+      if (el.hasAttributes && !el.hasAttributes()) {
+        if (rewrittenNodes) rewrittenNodes.add(el);
+        return;
+      }
       if (el.hasAttribute && el.hasAttribute('data-horizon-shim')) return;
-      var attrs = ['src', 'href', 'srcset', 'data-src', 'data-srcset', 'poster', 'data', 'formaction', 'style'];
-      for (var i = 0; i < attrs.length; i++) {
-        var a = attrs[i];
-        if (!el.hasAttribute || !el.hasAttribute(a)) continue;
-        var cur = el.getAttribute(a);
-        if (!cur || isProxyPath(cur)) continue;
-        var next = transformAttrForElement(el, a, cur);
-        if (next && next !== cur) {
-          OrigSetAttr.call(el, a, next);
+      var rawAttrs = el.attributes;
+      if (rawAttrs && rawAttrs.length) {
+        var updates = null;
+        for (var i = 0; i < rawAttrs.length; i++) {
+          var attrName = rawAttrs[i].name;
+          if (!TARGET_ATTR_MAP[attrName]) continue;
+          var cur = rawAttrs[i].value;
+          if (!cur || isProxyPath(cur)) continue;
+          var next = transformAttrForElement(el, attrName, cur);
+          if (next && next !== cur) {
+            if (!updates) updates = [];
+            updates.push(attrName, next);
+          }
         }
+        if (updates) {
+          for (var j = 0; j < updates.length; j += 2) {
+            OrigSetAttr.call(el, updates[j], updates[j + 1]);
+          }
+        }
+      }
+      if (el.tagName === 'STYLE' && el.textContent) {
+        var rwStyleText = rewriteCssInline(el.textContent);
+        if (rwStyleText !== el.textContent) el.textContent = rwStyleText;
       }
       if (rewrittenNodes) rewrittenNodes.add(el);
     }
@@ -964,10 +1177,16 @@ function buildRuntimeShimScript(cfg: {
           if (m.type === 'childList' && m.addedNodes) {
             for (var j = 0; j < m.addedNodes.length; j++) {
               var n = m.addedNodes[j];
-              if (!n || n.nodeType !== 1) continue;
+              if (!n) continue;
+              if (n.nodeType === 3 && n.parentElement && n.parentElement.tagName === 'STYLE' && n.nodeValue) {
+                var rwTxt = rewriteCssInline(n.nodeValue);
+                if (rwTxt !== n.nodeValue) n.nodeValue = rwTxt;
+                continue;
+              }
+              if (n.nodeType !== 1) continue;
               sanitizeAndRewriteElement(n);
-              if (n.querySelectorAll) {
-                var desc = n.querySelectorAll('[src],[href],[srcset],[data-src],[data-srcset],[poster],[data],[formaction],[style]');
+              if (n.firstElementChild && n.querySelectorAll) {
+                var desc = n.querySelectorAll('style,[src],[href],[srcset],[data-src],[data-srcset],[poster],[data],[formaction],[style]');
                 for (var k = 0; k < desc.length; k++) sanitizeAndRewriteElement(desc[k]);
               }
             }
@@ -994,21 +1213,25 @@ function buildRuntimeShimScript(cfg: {
       }
     }, true);
 
-    // 10. Guard dynamic forms whose action was set via JS without hitting /browser/form
+    // 10. Guard forms cleanly (both dynamic forms and SSR GET forms with data-horizon-action, preserving DOM structure)
     document.addEventListener('submit', function(ev) {
       var form = ev.target;
       if (!form || !form.getAttribute) return;
       var submitter = ev.submitter;
-      var action = (submitter && submitter.getAttribute && submitter.getAttribute('formaction')) ||
-        form.getAttribute('action') || '';
-      if (isProxyPath(action)) return;
-      var absUrl = resolveUpstream(action || CFG.baseUrl);
-      if (!absUrl) return;
-      ev.preventDefault();
       var method = String(
         (submitter && submitter.getAttribute && submitter.getAttribute('formmethod')) ||
         form.getAttribute('method') || 'GET'
       ).toUpperCase();
+      var submitterAction = submitter && submitter.getAttribute ? submitter.getAttribute('formaction') : '';
+      if (submitterAction && isProxyPath(submitterAction)) return;
+      var rawFormAttr = form.getAttribute('action') || '';
+      if (!submitterAction && method === 'POST' && isProxyPath(rawFormAttr)) return;
+      var horizonAction = form.getAttribute('data-horizon-action') || '';
+      var rawAction = submitterAction || (method === 'GET' && horizonAction) || rawFormAttr || '';
+      if (!submitterAction && !horizonAction && isProxyPath(rawAction)) return;
+      var absUrl = resolveUpstream(rawAction || CFG.baseUrl);
+      if (!absUrl) return;
+      ev.preventDefault();
       if (method === 'GET') {
         try {
           var targetObj = new URL(absUrl);
@@ -1044,15 +1267,6 @@ function buildRuntimeShimScript(cfg: {
       wrapHistory('pushState');
       wrapHistory('replaceState');
     }
-
-    // 12. Service Worker cannot operate in an opaque-origin sandbox; fail predictably without crashing callers
-    if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
-      try {
-        navigator.serviceWorker.register = function() {
-          return Promise.reject(new DOMException('Service Worker is not supported inside the Horizon proxy sandbox.', 'SecurityError'));
-        };
-      } catch (_e) {}
-    }
   } catch (_err) {}
 })();</script>`;
 }
@@ -1067,277 +1281,376 @@ const NON_JS_SCRIPT_TYPES = new Set([
   'text/html',
 ]);
 
+type BrowserCheerioDocument = NonNullable<ReturnType<cheerio.CheerioAPI['root']>['0']>;
+type BrowserCheerioChildNode = BrowserCheerioDocument['children'][number];
+type BrowserDomElement = Extract<BrowserCheerioChildNode, { tagName: string }>;
+
+function collectBrowserDomElements(root: BrowserCheerioDocument | undefined): BrowserDomElement[] {
+  const out: BrowserDomElement[] = [];
+  if (!root || !Array.isArray(root.children)) {
+    return out;
+  }
+  const stack: BrowserCheerioChildNode[] = [];
+  for (let i = root.children.length - 1; i >= 0; i--) {
+    stack.push(root.children[i]);
+  }
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'tag' || node.type === 'script' || node.type === 'style') {
+      out.push(node as BrowserDomElement);
+    }
+    if ('children' in node && Array.isArray(node.children) && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]);
+      }
+    }
+  }
+  return out;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+const BROWSER_SRC_TAGS = new Set([
+  'img',
+  'script',
+  'source',
+  'video',
+  'audio',
+  'track',
+  'embed',
+  'input',
+]);
+
 export function rewriteBrowserHtmlDocument(
   rawHtml: string,
   options: BrowserHtmlRewriteOptions
 ): BrowserHtmlRewriteResult {
   const $ = cheerio.load(rawHtml);
+  const elements = collectBrowserDomElements($.root()[0]);
 
   let effectiveBaseUrl = options.baseUrl;
-  const baseEl = $('base[href]').first();
-  if (baseEl.length > 0) {
-    const rawBaseHref = baseEl.attr('href') || '';
-    const resolvedBase = resolveSafeUrl(rawBaseHref, options.baseUrl);
-    if (resolvedBase && !resolvedBase.startsWith('data:')) {
-      effectiveBaseUrl = resolvedBase;
+  let baseResolved = false;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.name === 'base') {
+      if (!baseResolved && el.attribs && typeof el.attribs.href === 'string') {
+        const resolvedBase = resolveSafeUrl(el.attribs.href, options.baseUrl);
+        if (resolvedBase && !resolvedBase.startsWith('data:')) {
+          effectiveBaseUrl = resolvedBase;
+        }
+        baseResolved = true;
+      }
+      $(el).remove();
     }
-    $('base').remove();
   }
 
-  $('meta[http-equiv]').each((_idx, el) => {
-    const equiv = ($(el).attr('http-equiv') || '').trim().toLowerCase();
-    if (equiv === 'content-security-policy' || equiv === 'x-frame-options') {
-      $(el).remove();
-    } else if (equiv === 'refresh') {
-      const content = $(el).attr('content') || '';
-      const urlMatch = content.match(/^\s*(\d+)\s*;\s*url\s*=\s*(.+)$/i);
-      if (urlMatch) {
-        const delay = urlMatch[1];
-        const rawTarget = urlMatch[2].replace(/^['"]|['"]$/g, '').trim();
-        const resolved = resolveSafeUrl(rawTarget, effectiveBaseUrl);
-        if (resolved && !resolved.startsWith('data:')) {
-          const proxied = buildBrowserPageUrl(
-            options.sessionId,
-            options.tabId,
-            options.encryptTargetUrl(resolved)
-          );
-          $(el).attr('content', `${delay};url=${proxied}`);
-        } else {
-          $(el).remove();
+  const encCache = new Map<string, string>();
+  const encryptMemo = (resolvedUrl: string): string => {
+    let tok = encCache.get(resolvedUrl);
+    if (tok === undefined) {
+      tok = options.encryptTargetUrl(resolvedUrl);
+      if (encCache.size < 2000) encCache.set(resolvedUrl, tok);
+    }
+    return tok;
+  };
+
+  const urlEncodedSid = encodeQueryVal(options.sessionId);
+  const urlEncodedTabSuffix = options.tabId ? `&btab=${encodeQueryVal(options.tabId)}` : '';
+  const assetPrefix = `/browser/asset?bsid=${urlEncodedSid}&u=`;
+  const pagePrefix = `/browser/page?bsid=${urlEncodedSid}&u=`;
+  const downloadPrefix = `/browser/download?bsid=${urlEncodedSid}&u=`;
+
+  const assetUrlMemo = new Map<string, string>();
+  const makeAssetUrl = (resolvedUrl: string): string => {
+    let url = assetUrlMemo.get(resolvedUrl);
+    if (url === undefined) {
+      url = `${assetPrefix}${encodeQueryVal(encryptMemo(resolvedUrl))}`;
+      if (assetUrlMemo.size < 2000) assetUrlMemo.set(resolvedUrl, url);
+    }
+    return url;
+  };
+
+  const pageUrlMemo = new Map<string, string>();
+  const makePageUrl = (resolvedUrl: string): string => {
+    let url = pageUrlMemo.get(resolvedUrl);
+    if (url === undefined) {
+      url = `${pagePrefix}${encodeQueryVal(encryptMemo(resolvedUrl))}${urlEncodedTabSuffix}`;
+      if (pageUrlMemo.size < 2000) pageUrlMemo.set(resolvedUrl, url);
+    }
+    return url;
+  };
+
+  const downloadUrlMemo = new Map<string, string>();
+  const makeDownloadUrl = (resolvedUrl: string): string => {
+    let url = downloadUrlMemo.get(resolvedUrl);
+    if (url === undefined) {
+      url = `${downloadPrefix}${encodeQueryVal(encryptMemo(resolvedUrl))}`;
+      if (downloadUrlMemo.size < 2000) downloadUrlMemo.set(resolvedUrl, url);
+    }
+    return url;
+  };
+
+  const escSid = escapeHtmlAttr(options.sessionId);
+  const escTab = options.tabId ? escapeHtmlAttr(options.tabId) : '';
+
+  let headEl: BrowserDomElement | null = null;
+  let bodyEl: BrowserDomElement | null = null;
+  let firstTitleEl: BrowserDomElement | null = null;
+
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    const tag = el.name;
+    const attribs = el.attribs;
+    if (!attribs) continue;
+
+    if (tag === 'head' && !headEl) headEl = el;
+    else if (tag === 'body' && !bodyEl) bodyEl = el;
+    else if (tag === 'title' && !firstTitleEl) firstTitleEl = el;
+
+    if (tag === 'base') continue;
+
+    if (tag === 'meta' && attribs['http-equiv'] !== undefined) {
+      const equiv = (attribs['http-equiv'] || '').trim().toLowerCase();
+      if (equiv === 'content-security-policy' || equiv === 'x-frame-options') {
+        $(el).remove();
+        continue;
+      }
+      if (equiv === 'refresh') {
+        const content = attribs.content || '';
+        const urlMatch = content.match(/^\s*(\d+)\s*;\s*url\s*=\s*(.+)$/i);
+        if (urlMatch) {
+          const delay = urlMatch[1];
+          const rawTarget = urlMatch[2].replace(/^['"]|['"]$/g, '').trim();
+          const resolved = resolveSafeUrl(rawTarget, effectiveBaseUrl);
+          if (resolved && !resolved.startsWith('data:')) {
+            attribs.content = `${delay};url=${makePageUrl(resolved)}`;
+          } else {
+            $(el).remove();
+            continue;
+          }
         }
       }
     }
-  });
 
-  const makeAssetUrl = (resolvedUrl: string): string =>
-    buildBrowserAssetUrl(options.sessionId, options.encryptTargetUrl(resolvedUrl));
-
-  const makePageUrl = (resolvedUrl: string): string =>
-    buildBrowserPageUrl(options.sessionId, options.tabId, options.encryptTargetUrl(resolvedUrl));
-
-  const makeDownloadUrl = (resolvedUrl: string): string =>
-    buildBrowserDownloadUrl(options.sessionId, options.encryptTargetUrl(resolvedUrl));
-
-  $('a[href], area[href]').each((_idx, el) => {
-    const href = $(el).attr('href');
-    if (!href) return;
-    const trimmed = href.trim();
-    if (trimmed.startsWith('#') || isAlreadyProxiedPath(trimmed)) return;
-
-    const resolved = resolveSafeUrl(trimmed, effectiveBaseUrl);
-    if (!resolved || resolved.startsWith('data:')) {
-      $(el).attr('href', '#');
-      $(el).removeAttr('target');
-      return;
+    if ((tag === 'a' || tag === 'area') && attribs.href !== undefined && attribs.href) {
+      const trimmed = attribs.href.trim();
+      if (trimmed && !trimmed.startsWith('#') && !isAlreadyProxiedPath(trimmed)) {
+        const resolved = resolveSafeUrl(trimmed, effectiveBaseUrl);
+        if (!resolved || resolved.startsWith('data:')) {
+          attribs.href = '#';
+          delete attribs.target;
+        } else {
+          const isDownload = attribs.download !== undefined;
+          attribs.href = rewriteUrlPreservingFragment(
+            resolved,
+            isDownload ? makeDownloadUrl : makePageUrl
+          );
+          const target = (attribs.target || '').trim().toLowerCase();
+          if (target === '_top' || target === '_parent' || target === '_blank') {
+            attribs.target = '_self';
+          }
+        }
+      }
     }
 
-    const isDownload = $(el).attr('download') !== undefined;
-    $(el).attr(
-      'href',
-      rewriteUrlPreservingFragment(resolved, isDownload ? makeDownloadUrl : makePageUrl)
-    );
-    const target = ($(el).attr('target') || '').trim().toLowerCase();
-    if (target === '_top' || target === '_parent' || target === '_blank') {
-      $(el).attr('target', '_self');
+    if (
+      (tag === 'iframe' || tag === 'frame') &&
+      attribs.src !== undefined &&
+      attribs.src &&
+      !isAlreadyProxiedPath(attribs.src)
+    ) {
+      const resolved = resolveSafeUrl(attribs.src, effectiveBaseUrl);
+      attribs.src =
+        !resolved || resolved.startsWith('data:') ? 'about:blank' : makePageUrl(resolved);
     }
-  });
 
-  $('iframe[src], frame[src]').each((_idx, el) => {
-    const src = $(el).attr('src');
-    if (!src || isAlreadyProxiedPath(src)) return;
-    const resolved = resolveSafeUrl(src, effectiveBaseUrl);
-    if (!resolved || resolved.startsWith('data:')) {
-      $(el).attr('src', 'about:blank');
-      return;
+    if (
+      BROWSER_SRC_TAGS.has(tag) &&
+      attribs.src !== undefined &&
+      attribs.src &&
+      !isAlreadyProxiedPath(attribs.src)
+    ) {
+      const resolved = resolveSafeUrl(attribs.src, effectiveBaseUrl);
+      if (!resolved) {
+        delete attribs.src;
+      } else if (resolved.startsWith('data:')) {
+        attribs.src = resolved;
+      } else {
+        if (tag === 'script') {
+          attribs['data-horizon-orig-src'] = resolved;
+        }
+        attribs.src = rewriteUrlPreservingFragment(resolved, makeAssetUrl);
+      }
     }
-    $(el).attr('src', makePageUrl(resolved));
-  });
 
-  $(
-    'img[src], script[src], source[src], video[src], audio[src], track[src], embed[src], input[src]'
-  ).each((_idx, el) => {
-    const src = $(el).attr('src');
-    if (!src || isAlreadyProxiedPath(src)) return;
-    const resolved = resolveSafeUrl(src, effectiveBaseUrl);
-    if (!resolved) {
-      $(el).removeAttr('src');
-      return;
+    if (
+      (tag === 'img' || tag === 'source') &&
+      attribs['data-src'] !== undefined &&
+      attribs['data-src'] &&
+      !isAlreadyProxiedPath(attribs['data-src'])
+    ) {
+      const resolved = resolveSafeUrl(attribs['data-src'], effectiveBaseUrl);
+      if (resolved && !resolved.startsWith('data:')) {
+        attribs['data-src'] = rewriteUrlPreservingFragment(resolved, makeAssetUrl);
+      }
     }
-    if (resolved.startsWith('data:')) {
-      $(el).attr('src', resolved);
-      return;
+
+    if (
+      tag === 'video' &&
+      attribs.poster !== undefined &&
+      attribs.poster &&
+      !isAlreadyProxiedPath(attribs.poster)
+    ) {
+      const resolved = resolveSafeUrl(attribs.poster, effectiveBaseUrl);
+      if (!resolved) {
+        delete attribs.poster;
+      } else if (!resolved.startsWith('data:')) {
+        attribs.poster = makeAssetUrl(resolved);
+      }
     }
-    $(el).attr('src', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
-  });
 
-  $('img[data-src], source[data-src]').each((_idx, el) => {
-    const dataSrc = $(el).attr('data-src');
-    if (!dataSrc || isAlreadyProxiedPath(dataSrc)) return;
-    const resolved = resolveSafeUrl(dataSrc, effectiveBaseUrl);
-    if (resolved && !resolved.startsWith('data:')) {
-      $(el).attr('data-src', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
+    if (
+      tag === 'object' &&
+      attribs.data !== undefined &&
+      attribs.data &&
+      !isAlreadyProxiedPath(attribs.data)
+    ) {
+      const resolved = resolveSafeUrl(attribs.data, effectiveBaseUrl);
+      if (!resolved || resolved.startsWith('data:')) {
+        delete attribs.data;
+      } else {
+        attribs.data = makeAssetUrl(resolved);
+      }
     }
-  });
 
-  $('video[poster]').each((_idx, el) => {
-    const poster = $(el).attr('poster');
-    if (!poster || isAlreadyProxiedPath(poster)) return;
-    const resolved = resolveSafeUrl(poster, effectiveBaseUrl);
-    if (!resolved) {
-      $(el).removeAttr('poster');
-      return;
+    if ((tag === 'img' || tag === 'source') && attribs.srcset !== undefined && attribs.srcset) {
+      const rewritten = rewriteSrcset(attribs.srcset, effectiveBaseUrl, makeAssetUrl);
+      if (rewritten) attribs.srcset = rewritten;
+      else delete attribs.srcset;
     }
-    if (!resolved.startsWith('data:')) {
-      $(el).attr('poster', makeAssetUrl(resolved));
+
+    if (
+      (tag === 'img' || tag === 'source') &&
+      attribs['data-srcset'] !== undefined &&
+      attribs['data-srcset']
+    ) {
+      const rewritten = rewriteSrcset(attribs['data-srcset'], effectiveBaseUrl, makeAssetUrl);
+      if (rewritten) attribs['data-srcset'] = rewritten;
     }
-  });
 
-  $('object[data]').each((_idx, el) => {
-    const dataAttr = $(el).attr('data');
-    if (!dataAttr || isAlreadyProxiedPath(dataAttr)) return;
-    const resolved = resolveSafeUrl(dataAttr, effectiveBaseUrl);
-    if (!resolved || resolved.startsWith('data:')) {
-      $(el).removeAttr('data');
-      return;
-    }
-    $(el).attr('data', makeAssetUrl(resolved));
-  });
-
-  $('img[srcset], source[srcset]').each((_idx, el) => {
-    const srcset = $(el).attr('srcset');
-    if (!srcset) return;
-    const rewritten = rewriteSrcset(srcset, effectiveBaseUrl, makeAssetUrl);
-    if (rewritten) $(el).attr('srcset', rewritten);
-    else $(el).removeAttr('srcset');
-  });
-
-  $('img[data-srcset], source[data-srcset]').each((_idx, el) => {
-    const dataSrcset = $(el).attr('data-srcset');
-    if (!dataSrcset) return;
-    const rewritten = rewriteSrcset(dataSrcset, effectiveBaseUrl, makeAssetUrl);
-    if (rewritten) $(el).attr('data-srcset', rewritten);
-  });
-
-  // Rewrite SVG external sprite/image references while preserving #id fragments
-  $('use[href], use[xlink\\:href], image[href], image[xlink\\:href]').each((_idx, el) => {
-    for (const attr of ['href', 'xlink:href']) {
-      const val = $(el).attr(attr);
-      if (!val || val.trim().startsWith('#') || isAlreadyProxiedPath(val)) continue;
-      const resolved = resolveSafeUrl(val, effectiveBaseUrl);
-      if (!resolved) continue;
-      $(el).attr(
-        attr,
-        resolved.startsWith('data:')
+    if (tag === 'use' || tag === 'image') {
+      for (const attr of ['href', 'xlink:href']) {
+        const val = attribs[attr];
+        if (!val || val.trim().startsWith('#') || isAlreadyProxiedPath(val)) continue;
+        const resolved = resolveSafeUrl(val, effectiveBaseUrl);
+        if (!resolved) continue;
+        attribs[attr] = resolved.startsWith('data:')
           ? resolved
-          : rewriteUrlPreservingFragment(resolved, makeAssetUrl)
-      );
-    }
-  });
-
-  $('link[href]').each((_idx, el) => {
-    const href = $(el).attr('href');
-    if (!href || isAlreadyProxiedPath(href)) return;
-    const rel = ($(el).attr('rel') || '').toLowerCase();
-    if (rel.includes('manifest') || rel.includes('preconnect') || rel.includes('dns-prefetch')) {
-      $(el).remove();
-      return;
-    }
-    const resolved = resolveSafeUrl(href, effectiveBaseUrl);
-    if (!resolved) {
-      $(el).remove();
-      return;
-    }
-    if (resolved.startsWith('data:')) {
-      $(el).attr('href', resolved);
-      return;
-    }
-    $(el).attr('href', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
-  });
-
-  // Rewrite button/input formaction attributes
-  $('button[formaction], input[formaction]').each((_idx, el) => {
-    const raw = $(el).attr('formaction');
-    if (!raw || isAlreadyProxiedPath(raw)) return;
-    const resolved = resolveSafeUrl(raw, effectiveBaseUrl);
-    if (!resolved || resolved.startsWith('data:')) {
-      $(el).removeAttr('formaction');
-      return;
-    }
-    const enc = options.encryptTargetUrl(resolved);
-    const fm = ($(el).attr('formmethod') || 'get').trim().toLowerCase();
-    $(el).attr(
-      'formaction',
-      fm === 'post'
-        ? buildBrowserFormUrl(options.sessionId, options.tabId, enc)
-        : buildBrowserPageUrl(options.sessionId, options.tabId, enc)
-    );
-  });
-
-  // Rewrite BOTH GET and POST forms through /browser/page or /browser/form
-  $('form').each((_idx, el) => {
-    const method = ($(el).attr('method') || 'get').trim().toLowerCase();
-    const rawAction = $(el).attr('action') || effectiveBaseUrl;
-    if (isAlreadyProxiedPath(rawAction)) return;
-    const resolved = resolveSafeUrl(rawAction, effectiveBaseUrl);
-    if (!resolved || resolved.startsWith('data:')) {
-      $(el).attr('action', '#');
-      return;
+          : rewriteUrlPreservingFragment(resolved, makeAssetUrl);
+      }
     }
 
-    const encryptedAction = options.encryptTargetUrl(resolved);
-    $(el).removeAttr('target');
-    $(el).find('input[name="bsid"], input[name="u"], input[name="btab"]').remove();
-
-    if (method === 'post') {
-      $(el).attr('method', 'post');
-      $(el).attr('action', buildBrowserFormUrl(options.sessionId, options.tabId, encryptedAction));
-    } else {
-      $(el).attr('method', 'get');
-      $(el).attr('action', '/browser/page');
-      const escSid = cheerio.load('')('<div>').text(options.sessionId).html() || '';
-      const escEnc = cheerio.load('')('<div>').text(encryptedAction).html() || '';
-      const escTab = cheerio.load('')('<div>').text(options.tabId).html() || '';
-      $(el).prepend(
-        `<input type="hidden" name="bsid" value="${escSid}" />` +
-          `<input type="hidden" name="u" value="${escEnc}" />` +
-          (options.tabId ? `<input type="hidden" name="btab" value="${escTab}" />` : '')
-      );
+    if (tag === 'link' && attribs.href !== undefined && attribs.href) {
+      const rel = (attribs.rel || '').toLowerCase();
+      if (rel.includes('manifest') || rel.includes('preconnect') || rel.includes('dns-prefetch')) {
+        $(el).remove();
+        continue;
+      }
+      if (!isAlreadyProxiedPath(attribs.href)) {
+        const resolved = resolveSafeUrl(attribs.href, effectiveBaseUrl);
+        if (!resolved) {
+          $(el).remove();
+          continue;
+        }
+        attribs.href = resolved.startsWith('data:')
+          ? resolved
+          : rewriteUrlPreservingFragment(resolved, makeAssetUrl);
+      }
     }
-  });
 
-  // AST-rewrite inline <script> blocks safely (no regex bulk replacement)
-  $('script:not([src])').each((_idx, el) => {
-    if ($(el).attr('data-horizon-shim') || $(el).attr('data-horizon-rewritten')) return;
-    const rawType = ($(el).attr('type') || '').trim().toLowerCase();
-    if (rawType && NON_JS_SCRIPT_TYPES.has(rawType)) return;
-    const isModule = rawType === 'module';
-    const inlineCode = $(el).html();
-    if (!inlineCode) return;
-    const rewritten = rewriteJavaScriptAst(inlineCode, {
-      baseUrl: effectiveBaseUrl,
-      buildAssetUrl: makeAssetUrl,
-      mode: isModule ? 'module' : 'auto',
-    });
-    if (rewritten.modified) {
-      $(el).text(rewritten.code);
-      $(el).attr('data-horizon-rewritten', '1');
+    if ((tag === 'button' || tag === 'input') && attribs.formaction !== undefined) {
+      const raw = attribs.formaction;
+      if (raw && !isAlreadyProxiedPath(raw)) {
+        const resolved = resolveSafeUrl(raw, effectiveBaseUrl);
+        if (!resolved || resolved.startsWith('data:')) {
+          delete attribs.formaction;
+        } else {
+          const enc = encryptMemo(resolved);
+          const fm = (attribs.formmethod || 'get').trim().toLowerCase();
+          attribs.formaction =
+            fm === 'post'
+              ? buildBrowserFormUrl(options.sessionId, options.tabId, enc)
+              : buildBrowserPageUrl(options.sessionId, options.tabId, enc);
+        }
+      }
     }
-  });
 
-  $('style').each((_idx, el) => {
-    const css = $(el).html();
-    if (css) $(el).html(rewriteCssUrls(css, effectiveBaseUrl, makeAssetUrl));
-  });
+    if (tag === 'form') {
+      const method = (attribs.method || 'get').trim().toLowerCase();
+      const rawAction = attribs.action || effectiveBaseUrl;
+      if (!isAlreadyProxiedPath(rawAction)) {
+        const resolved = resolveSafeUrl(rawAction, effectiveBaseUrl);
+        if (!resolved || resolved.startsWith('data:')) {
+          attribs.action = '#';
+        } else {
+          const encryptedAction = encryptMemo(resolved);
+          delete attribs.target;
 
-  $('[style]').each((_idx, el) => {
-    const inlineStyle = $(el).attr('style');
-    if (inlineStyle) $(el).attr('style', rewriteCssUrls(inlineStyle, effectiveBaseUrl, makeAssetUrl));
-  });
+          if (method === 'post') {
+            attribs.method = 'post';
+            attribs.action = buildBrowserFormUrl(options.sessionId, options.tabId, encryptedAction);
+          } else {
+            attribs.method = 'get';
+            attribs.action = '/browser/page';
+            attribs['data-horizon-action'] = resolved;
+          }
+        }
+      }
+    }
 
-  $('[integrity]').removeAttr('integrity');
-  $('[crossorigin]').removeAttr('crossorigin');
+    if (
+      tag === 'script' &&
+      attribs.src === undefined &&
+      attribs['data-horizon-shim'] === undefined &&
+      attribs['data-horizon-rewritten'] === undefined
+    ) {
+      const rawType = (attribs.type || '').trim().toLowerCase();
+      if (!rawType || !NON_JS_SCRIPT_TYPES.has(rawType)) {
+        const inlineCode = $(el).html();
+        if (inlineCode) {
+          const rewritten = rewriteJavaScriptAst(inlineCode, {
+            baseUrl: effectiveBaseUrl,
+            buildAssetUrl: makeAssetUrl,
+            mode: rawType === 'module' ? 'module' : 'auto',
+          });
+          if (rewritten.modified) {
+            $(el).text(rewritten.code);
+            attribs['data-horizon-rewritten'] = '1';
+          }
+        }
+      }
+    }
 
-  const rawTitle = $('title').first().text().trim();
+    if (tag === 'style') {
+      const css = $(el).html();
+      if (css) $(el).html(rewriteCssUrls(css, effectiveBaseUrl, makeAssetUrl));
+    }
+
+    if (attribs.style !== undefined && attribs.style) {
+      attribs.style = rewriteCssUrls(attribs.style, effectiveBaseUrl, makeAssetUrl);
+    }
+
+    if (attribs.integrity !== undefined) delete attribs.integrity;
+    if (attribs.crossorigin !== undefined) delete attribs.crossorigin;
+  }
+
+  const rawTitle = firstTitleEl ? $(firstTitleEl).text().trim() : '';
   const title = rawTitle || effectiveBaseUrl;
 
   const shim = buildRuntimeShimScript({
@@ -1347,8 +1660,8 @@ export function rewriteBrowserHtmlDocument(
     proxyOrigin: options.proxyOrigin,
   });
 
-  if ($('head').length > 0) {
-    $('head').prepend(shim);
+  if (headEl) {
+    $(headEl).prepend(shim);
   } else {
     $.root().prepend(shim);
   }
@@ -1360,8 +1673,8 @@ export function rewriteBrowserHtmlDocument(
     displayUrl: options.baseUrl,
   });
   const bridgeScript = `<script data-horizon-shim="1">(function(){try{window.parent.postMessage(${metaPayload},'*');}catch(e){}})();</script>`;
-  if ($('body').length > 0) {
-    $('body').append(bridgeScript);
+  if (bodyEl) {
+    $(bodyEl).append(bridgeScript);
   } else {
     $.root().append(bridgeScript);
   }

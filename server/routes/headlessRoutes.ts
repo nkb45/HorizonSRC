@@ -107,7 +107,7 @@ export function createHeadlessRouter(): Router {
           res.status(400).json({
             ok: false,
             code: 'INVALID_ENGINE',
-            error: 'Unsupported browser engine. Use chromium, firefox, or webkit.',
+            error: 'Unsupported browser engine. Use chromium or obscura.',
           });
           return;
         }

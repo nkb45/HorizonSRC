@@ -157,15 +157,14 @@ export function SettingsPopover({
                   </span>
                 </div>
                 <div
-                  className="grid grid-cols-3 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
+                  className="grid grid-cols-2 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
                   role="group"
                   aria-label="Headless browser engine"
                 >
                   {(
                     headlessStatus?.engines ?? [
                       { id: 'chromium' as const, label: 'Chromium', available: true, running: false, streamingMode: 'cdp' as const, unavailableReason: null },
-                      { id: 'firefox' as const, label: 'Firefox', available: false, running: false, streamingMode: 'polling' as const, unavailableReason: 'Not installed' },
-                      { id: 'webkit' as const, label: 'WebKit', available: false, running: false, streamingMode: 'polling' as const, unavailableReason: 'Not installed' },
+                      { id: 'obscura' as const, label: 'Obscura', available: true, running: false, streamingMode: 'cdp' as const, unavailableReason: null },
                     ]
                   ).map((eng) => {
                     const isSelected = headlessEngine === eng.id;
@@ -178,11 +177,11 @@ export function SettingsPopover({
                         disabled={!eng.available}
                         title={
                           eng.available
-                            ? `${eng.label} (${eng.streamingMode === 'cdp' ? 'CDP live' : 'Screenshot polling'})`
+                            ? `${eng.label} (${eng.id === 'obscura' ? 'Lightweight Rust+V8 CDP' : 'Full Chromium CDP'})`
                             : eng.unavailableReason || `${eng.label} unavailable`
                         }
                         onClick={() => onHeadlessEngineChange(eng.id)}
-                        className={`cursor-pointer rounded-[2px] px-1 py-1.5 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
+                        className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
                           isSelected
                             ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
                             : 'text-white/60 hover:text-white'
@@ -193,11 +192,9 @@ export function SettingsPopover({
                     );
                   })}
                 </div>
-                {headlessStatus?.engines.some((e) => !e.available) && (
-                  <p className="mt-1.5 text-[10px] leading-snug text-white/45">
-                    Uninstalled engines are disabled. Switching closes the current engine.
-                  </p>
-                )}
+                <p className="mt-1.5 text-[10px] leading-snug text-white/45">
+                  Obscura is lighter &amp; faster to start. Switching closes the current engine.
+                </p>
               </div>
             )}
 

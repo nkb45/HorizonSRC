@@ -106,8 +106,9 @@ export default function App() {
       if (status) {
         setHStatus(status);
         setHBlockMedia(status.blockHeavyMediaDefault);
-        const preferred = status.engines.find((e) => e.id === status.defaultEngine && e.available)
-          ?? status.engines.find((e) => e.available);
+        const preferred =
+          status.engines.find((e) => e.id === status.defaultEngine && e.available) ??
+          status.engines.find((e) => e.available);
         if (preferred) {
           hEngineRef.current = preferred.id;
           setHEngine(preferred.id);
@@ -550,6 +551,7 @@ export default function App() {
     [activeTab.currentUrl, activeTab.id, activeTab.proxyMode, browser, ensureHeadlessSession, ensureHeadlessTabFor]
   );
 
+
   const handleToggleHeadlessBlockMedia = useCallback(async (enabled: boolean) => {
     setHBlockMedia(enabled);
     if (!hSessionIdRef.current) return;
@@ -694,7 +696,9 @@ export default function App() {
       : mode === 'browser' && vInitializing
         ? 'Connecting...'
         : mode === 'headless' && hInitializing
-          ? 'Launching Chromium...'
+          ? hEngine === 'obscura'
+            ? 'Launching Obscura...'
+            : 'Launching Chromium...'
           : null;
   const activeCookieCount = mode === 'headless' ? hCookieCount : vCookieCount;
   const activeCanClearCookies =
@@ -749,7 +753,7 @@ export default function App() {
             alt=""
             decoding="async"
             referrerPolicy="no-referrer"
-            className="absolute inset-0 h-full w-full object-cover"
+            className={isHome ? 'absolute inset-0 h-full w-full object-cover' : 'hidden'}
             style={{ objectPosition: prevWallpaper.objectPosition }}
           />
         )}
@@ -760,9 +764,11 @@ export default function App() {
           decoding="async"
           fetchPriority="high"
           referrerPolicy="no-referrer"
-          className={`absolute inset-0 h-full w-full object-cover ${
-            prevWallpaper ? 'wallpaper-enter' : ''
-          }`}
+          className={
+            isHome
+              ? `absolute inset-0 h-full w-full object-cover ${prevWallpaper ? 'wallpaper-enter' : ''}`
+              : 'hidden'
+          }
           style={{ objectPosition: activeWallpaper.objectPosition }}
         />
         <div

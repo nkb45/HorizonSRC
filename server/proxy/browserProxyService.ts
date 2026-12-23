@@ -15,7 +15,11 @@ import { rewriteBrowserHtmlDocument } from './browserHtmlRewriter.ts';
 import { type BrowserSession, browserSessionStore } from './browserSessionStore.ts';
 import { rewriteCssUrls } from './cssRewriter.ts';
 import { rewriteJavaScriptAst } from './jsRewriter.ts';
-import { isCacheablePublicAsset, staticAssetCache } from './staticCache.ts';
+import {
+  isCacheablePublicAsset,
+  STATIC_CACHE_MAX_ENTRY_BYTES,
+  staticAssetCache,
+} from './staticCache.ts';
 
 export class BrowserProxyAuthError extends Error {
   constructor(message: string) {
@@ -61,6 +65,7 @@ export type BrowserAssetStreamResult =
       stream: NodeJS.ReadableStream;
       contentType: string;
       headers: Record<string, string>;
+      cacheControl?: string;
       decompressed: boolean;
       abort: () => void;
     };
@@ -268,6 +273,20 @@ function rewriteAssetUrl(session: BrowserSession, assetUrl: string): string {
   return `/browser/asset?bsid=${encodeURIComponent(session.sessionId)}&u=${encodeURIComponent(enc)}`;
 }
 
+function createMemoizedAssetUrlBuilder(session: BrowserSession): (assetUrl: string) => string {
+  const memo = new Map<string, string>();
+  const prefix = `/browser/asset?bsid=${encodeURIComponent(session.sessionId)}&u=`;
+  return (assetUrl: string): string => {
+    let out = memo.get(assetUrl);
+    if (out === undefined) {
+      const enc = browserSessionStore.encryptUrlForSession(session, assetUrl);
+      out = `${prefix}${encodeURIComponent(enc)}`;
+      if (memo.size < 2000) memo.set(assetUrl, out);
+    }
+    return out;
+  };
+}
+
 function filterSafeResponseHeaders(raw: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -455,9 +474,8 @@ export async function handleBrowserPageRequest(params: {
     }
 
     if (!isAttachment && mime === 'text/css') {
-      const css = rewriteCssUrls(upstream.body.toString('utf8'), upstream.finalUrl, (assetUrl) =>
-        rewriteAssetUrl(session, assetUrl)
-      );
+      const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
+      const css = rewriteCssUrls(upstream.body.toString('utf8'), upstream.finalUrl, buildAssetUrl);
       proxyDiagnostics.record({
         sessionId: session.sessionId,
         kind: 'page',
@@ -549,7 +567,7 @@ export async function handleBrowserAssetRequest(
 
 /**
  * Streaming-first asset handler:
- * - Serves safe public cached static assets when eligible (no cookies/auth)
+ * - Serves safe public cached static assets (SVG, raw CSS, raw JS, images/fonts) when eligible (no cookies/auth)
  * - Buffers only text/css, image/svg+xml, and small JS files requiring rewriting
  * - Streams images (WebP/AVIF/PNG/JPEG), fonts, video/audio (Range-aware), and binaries directly
  */
@@ -561,38 +579,160 @@ export async function handleBrowserAssetStreamRequest(params: {
   ifModifiedSince?: string;
   signal?: AbortSignal;
 }): Promise<BrowserAssetStreamResult> {
-  const startedAt = Date.now();
   const session = requireSession(params.sessionId);
   const targetUrl = decryptTarget(session, params.encryptedToken);
+  return executeBrowserAssetStream(session, targetUrl, params);
+}
+
+export async function handleBrowserAssetStreamByTargetUrl(params: {
+  sessionId: string;
+  targetUrl: string;
+  rangeHeader?: string;
+  ifNoneMatch?: string;
+  ifModifiedSince?: string;
+  signal?: AbortSignal;
+}): Promise<BrowserAssetStreamResult> {
+  const session = requireSession(params.sessionId);
+  const validated = validateTargetUrl(params.targetUrl, config.allowedPorts).toString();
+  return executeBrowserAssetStream(session, validated, params);
+}
+
+async function executeBrowserAssetStream(
+  session: BrowserSession,
+  targetUrl: string,
+  params: {
+    rangeHeader?: string;
+    ifNoneMatch?: string;
+    ifModifiedSince?: string;
+    signal?: AbortSignal;
+  }
+): Promise<BrowserAssetStreamResult> {
+  const startedAt = Date.now();
   const parsedTarget = new URL(targetUrl);
   const cookieHeader = session.cookieJar.getCookieHeader(parsedTarget);
 
-  // Check safe public static cache only when no session cookies and no Range header
+  // Check safe public static caches when no session cookies and no Range header
   if (!cookieHeader && !params.rangeHeader) {
-    const cached = staticAssetCache.get(targetUrl);
-    if (cached) {
+    const cachedBin = staticAssetCache.get(`bin:${targetUrl}`) ?? staticAssetCache.get(`svg:${targetUrl}`) ?? staticAssetCache.get(targetUrl);
+    if (cachedBin) {
       proxyDiagnostics.recordCacheHit();
+      if (params.ifNoneMatch && cachedBin.etag && params.ifNoneMatch === cachedBin.etag) {
+        proxyDiagnostics.record({
+          sessionId: session.sessionId,
+          kind: 'asset',
+          method: 'GET',
+          originalUrl: targetUrl,
+          proxiedUrl: '/browser/asset',
+          statusCode: 304,
+          contentType: cachedBin.contentType,
+          durationMs: Date.now() - startedAt,
+          bytes: 0,
+          streamed: false,
+          ok: true,
+        });
+        return {
+          kind: 'buffered',
+          statusCode: 304,
+          body: Buffer.alloc(0),
+          contentType: cachedBin.contentType,
+          cacheControl: 'private, max-age=120',
+          etag: cachedBin.etag,
+          lastModified: cachedBin.lastModified,
+          cacheHit: true,
+        };
+      }
       proxyDiagnostics.record({
         sessionId: session.sessionId,
         kind: 'asset',
         method: 'GET',
         originalUrl: targetUrl,
         proxiedUrl: '/browser/asset',
-        statusCode: cached.statusCode,
-        contentType: cached.contentType,
+        statusCode: cachedBin.statusCode,
+        contentType: cachedBin.contentType,
         durationMs: Date.now() - startedAt,
-        bytes: cached.body.length,
+        bytes: cachedBin.body.length,
         streamed: false,
         ok: true,
       });
       return {
         kind: 'buffered',
-        statusCode: cached.statusCode,
-        body: cached.body,
-        contentType: cached.contentType,
+        statusCode: cachedBin.statusCode,
+        body: cachedBin.body,
+        contentType: cachedBin.contentType,
         cacheControl: 'private, max-age=120',
-        etag: cached.etag,
-        lastModified: cached.lastModified,
+        etag: cachedBin.etag,
+        lastModified: cachedBin.lastModified,
+        cacheHit: true,
+      };
+    }
+
+    const cachedCss = staticAssetCache.get(`raw-css:${targetUrl}`);
+    if (cachedCss) {
+      proxyDiagnostics.recordCacheHit();
+      const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
+      const rewrittenCss = rewriteCssUrls(
+        cachedCss.body.toString('utf8'),
+        cachedCss.finalUrl || targetUrl,
+        buildAssetUrl
+      );
+      const body = Buffer.from(rewrittenCss, 'utf8');
+      proxyDiagnostics.record({
+        sessionId: session.sessionId,
+        kind: 'asset',
+        method: 'GET',
+        originalUrl: targetUrl,
+        proxiedUrl: '/browser/asset',
+        statusCode: cachedCss.statusCode,
+        contentType: 'text/css',
+        durationMs: Date.now() - startedAt,
+        bytes: body.length,
+        streamed: false,
+        ok: true,
+      });
+      return {
+        kind: 'buffered',
+        statusCode: cachedCss.statusCode,
+        body,
+        contentType: 'text/css; charset=utf-8',
+        cacheControl: 'private, max-age=120',
+        etag: cachedCss.etag,
+        lastModified: cachedCss.lastModified,
+        cacheHit: true,
+      };
+    }
+
+    const cachedJs = staticAssetCache.get(`raw-js:${targetUrl}`);
+    if (cachedJs) {
+      proxyDiagnostics.recordCacheHit();
+      const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
+      const rewritten = rewriteJavaScriptAst(cachedJs.body.toString('utf8'), {
+        baseUrl: cachedJs.finalUrl || targetUrl,
+        buildAssetUrl,
+        maxBytes: config.jsRewriteMaxBytes,
+        mode: 'auto',
+      });
+      const body = rewritten.modified ? Buffer.from(rewritten.code, 'utf8') : cachedJs.body;
+      proxyDiagnostics.record({
+        sessionId: session.sessionId,
+        kind: 'asset',
+        method: 'GET',
+        originalUrl: targetUrl,
+        proxiedUrl: '/browser/asset',
+        statusCode: cachedJs.statusCode,
+        contentType: cachedJs.contentType,
+        durationMs: Date.now() - startedAt,
+        bytes: body.length,
+        streamed: false,
+        ok: true,
+      });
+      return {
+        kind: 'buffered',
+        statusCode: cachedJs.statusCode,
+        body,
+        contentType: cachedJs.contentType,
+        cacheControl: 'private, max-age=120',
+        etag: cachedJs.etag,
+        lastModified: cachedJs.lastModified,
         cacheHit: true,
       };
     }
@@ -640,7 +780,6 @@ export async function handleBrowserAssetStreamRequest(params: {
       upstream.statusCode === 204 || upstream.statusCode === 205 || upstream.statusCode === 304;
 
     if (isEmptyStatus) {
-      upstream.abort();
       releaseOnce();
       return {
         kind: 'buffered',
@@ -652,14 +791,37 @@ export async function handleBrowserAssetStreamRequest(params: {
       };
     }
 
+    const cacheInfo = isCacheablePublicAsset({
+      statusCode: upstream.statusCode,
+      contentType: upstream.contentType,
+      headers: upstream.headers,
+      hadRequestCookies: Boolean(cookieHeader),
+      hadAuthorization: false,
+    });
+
     // Rewrite CSS
     if (mime === 'text/css') {
       try {
         const rawBuf = await readStreamWithLimit(upstream.stream, config.maxAssetBytes);
+        if (cacheInfo.cacheable) {
+          staticAssetCache.set(
+            `raw-css:${targetUrl}`,
+            {
+              statusCode: upstream.statusCode,
+              contentType: 'text/css; charset=utf-8',
+              body: rawBuf,
+              finalUrl: upstream.finalUrl,
+              etag: upstream.headers['etag'],
+              lastModified: upstream.headers['last-modified'],
+            },
+            cacheInfo.ttlMs
+          );
+        }
+        const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
         const rewrittenCss = rewriteCssUrls(
           rawBuf.toString('utf8'),
           upstream.finalUrl,
-          (assetUrl) => rewriteAssetUrl(session, assetUrl)
+          buildAssetUrl
         );
         const body = Buffer.from(rewrittenCss, 'utf8');
         proxyDiagnostics.record({
@@ -680,11 +842,14 @@ export async function handleBrowserAssetStreamRequest(params: {
           statusCode: upstream.statusCode,
           body,
           contentType: 'text/css; charset=utf-8',
+          cacheControl: cacheInfo.cacheable ? 'private, max-age=120' : undefined,
           etag: upstream.headers['etag'],
           lastModified: upstream.headers['last-modified'],
         };
-      } finally {
+      } catch (err) {
         upstream.abort();
+        throw err;
+      } finally {
         releaseOnce();
       }
     }
@@ -694,16 +859,9 @@ export async function handleBrowserAssetStreamRequest(params: {
       try {
         const rawBuf = await readStreamWithLimit(upstream.stream, config.maxAssetBytes);
         const body = sanitizeSvgBuffer(rawBuf);
-        const cacheInfo = isCacheablePublicAsset({
-          statusCode: upstream.statusCode,
-          contentType: 'image/svg+xml',
-          headers: upstream.headers,
-          hadRequestCookies: Boolean(cookieHeader),
-          hadAuthorization: false,
-        });
         if (cacheInfo.cacheable) {
           staticAssetCache.set(
-            targetUrl,
+            `svg:${targetUrl}`,
             {
               statusCode: upstream.statusCode,
               contentType: 'image/svg+xml; charset=utf-8',
@@ -733,9 +891,13 @@ export async function handleBrowserAssetStreamRequest(params: {
           body,
           contentType: 'image/svg+xml; charset=utf-8',
           cacheControl: cacheInfo.cacheable ? 'private, max-age=120' : undefined,
+          etag: upstream.headers['etag'],
+          lastModified: upstream.headers['last-modified'],
         };
-      } finally {
+      } catch (err) {
         upstream.abort();
+        throw err;
+      } finally {
         releaseOnce();
       }
     }
@@ -751,9 +913,24 @@ export async function handleBrowserAssetStreamRequest(params: {
       }
       if (!readRes.exceeded) {
         try {
+          if (cacheInfo.cacheable) {
+            staticAssetCache.set(
+              `raw-js:${targetUrl}`,
+              {
+                statusCode: upstream.statusCode,
+                contentType: upstream.contentType,
+                body: readRes.buffer,
+                finalUrl: upstream.finalUrl,
+                etag: upstream.headers['etag'],
+                lastModified: upstream.headers['last-modified'],
+              },
+              cacheInfo.ttlMs
+            );
+          }
+          const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
           const rewritten = rewriteJavaScriptAst(readRes.buffer.toString('utf8'), {
             baseUrl: upstream.finalUrl,
-            buildAssetUrl: (assetUrl) => rewriteAssetUrl(session, assetUrl),
+            buildAssetUrl,
             maxBytes: config.jsRewriteMaxBytes,
             mode: 'auto',
           });
@@ -776,11 +953,14 @@ export async function handleBrowserAssetStreamRequest(params: {
             statusCode: upstream.statusCode,
             body,
             contentType: upstream.contentType,
+            cacheControl: cacheInfo.cacheable ? 'private, max-age=120' : undefined,
             etag: upstream.headers['etag'],
             lastModified: upstream.headers['last-modified'],
           };
-        } finally {
+        } catch (err) {
           upstream.abort();
+          throw err;
+        } finally {
           releaseOnce();
         }
       }
@@ -816,6 +996,7 @@ export async function handleBrowserAssetStreamRequest(params: {
         stream: readRes.combinedStream,
         contentType: upstream.contentType,
         headers: filterSafeResponseHeaders(upstream.headers),
+        cacheControl: cacheInfo.cacheable ? 'private, max-age=120' : undefined,
         decompressed: true,
         abort: () => {
           upstream.abort();
@@ -828,17 +1009,52 @@ export async function handleBrowserAssetStreamRequest(params: {
     }
 
     // Stream everything else (WebP/AVIF/PNG/JPEG, WOFF2/TTF/OTF, MP4/WebM, PDF, large JS)
+    // Tap small public static binary/font/image streams <= 1MB so repeat loads hit cache in 0ms
+    const shouldCollectForCache =
+      cacheInfo.cacheable &&
+      !params.rangeHeader &&
+      (declaredLength === 0 || declaredLength <= STATIC_CACHE_MAX_ENTRY_BYTES);
+    let cacheChunks: Buffer[] | null = shouldCollectForCache ? [] : null;
+    let cacheCollectedBytes = 0;
+
+    if (shouldCollectForCache) {
+      upstream.stream.on('data', (chunk: Buffer) => {
+        if (!cacheChunks) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        cacheCollectedBytes += buf.length;
+        if (cacheCollectedBytes > STATIC_CACHE_MAX_ENTRY_BYTES) {
+          cacheChunks = null;
+          return;
+        }
+        cacheChunks.push(buf);
+      });
+    }
+
     proxyDiagnostics.incStream();
     let streamClosed = false;
-    const finishStream = () => {
+    const finishStream = (completedCleanly: boolean) => {
       if (streamClosed) return;
       streamClosed = true;
+      if (completedCleanly && cacheChunks && cacheChunks.length > 0) {
+        staticAssetCache.set(
+          `bin:${targetUrl}`,
+          {
+            statusCode: upstream.statusCode,
+            contentType: upstream.contentType,
+            body: Buffer.concat(cacheChunks),
+            etag: upstream.headers['etag'],
+            lastModified: upstream.headers['last-modified'],
+          },
+          cacheInfo.ttlMs
+        );
+      }
+      cacheChunks = null;
       proxyDiagnostics.decStream();
       releaseOnce();
     };
-    upstream.stream.once('end', finishStream);
-    upstream.stream.once('close', finishStream);
-    upstream.stream.once('error', finishStream);
+    upstream.stream.once('end', () => finishStream(true));
+    upstream.stream.once('close', () => finishStream(false));
+    upstream.stream.once('error', () => finishStream(false));
 
     proxyDiagnostics.record({
       sessionId: session.sessionId,
@@ -860,10 +1076,11 @@ export async function handleBrowserAssetStreamRequest(params: {
       stream: upstream.stream,
       contentType: upstream.contentType,
       headers: filterSafeResponseHeaders(upstream.headers),
+      cacheControl: cacheInfo.cacheable && !params.rangeHeader ? 'private, max-age=120' : undefined,
       decompressed: upstream.decompressed,
       abort: () => {
         upstream.abort();
-        finishStream();
+        finishStream(false);
       },
     };
   } catch (err) {
@@ -888,9 +1105,27 @@ export async function handleBrowserDownloadStreamRequest(params: {
   encryptedToken: string;
   signal?: AbortSignal;
 }): Promise<BrowserDownloadStreamResult> {
-  const startedAt = Date.now();
   const session = requireSession(params.sessionId);
   const targetUrl = decryptTarget(session, params.encryptedToken);
+  return executeBrowserDownloadStream(session, targetUrl, params.signal);
+}
+
+export async function handleBrowserDownloadStreamByTargetUrl(params: {
+  sessionId: string;
+  targetUrl: string;
+  signal?: AbortSignal;
+}): Promise<BrowserDownloadStreamResult> {
+  const session = requireSession(params.sessionId);
+  const validated = validateTargetUrl(params.targetUrl, config.allowedPorts).toString();
+  return executeBrowserDownloadStream(session, validated, params.signal);
+}
+
+async function executeBrowserDownloadStream(
+  session: BrowserSession,
+  targetUrl: string,
+  signal?: AbortSignal
+): Promise<BrowserDownloadStreamResult> {
+  const startedAt = Date.now();
   const releaseSlot = acquireHttpSlot();
   let slotReleased = false;
   const releaseOnce = () => {
@@ -906,7 +1141,7 @@ export async function handleBrowserDownloadStreamRequest(params: {
       maxRedirects: config.maxRedirects,
       allowedPorts: config.allowedPorts,
       cookieJar: session.cookieJar,
-      signal: params.signal,
+      signal,
     });
 
     proxyDiagnostics.incStream();

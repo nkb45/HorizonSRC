@@ -4,13 +4,14 @@ export interface CachedStaticAsset {
   statusCode: number;
   contentType: string;
   body: Buffer;
+  finalUrl?: string;
   etag?: string;
   lastModified?: string;
   expiresAt: number;
   storedAt: number;
 }
 
-const MAX_SINGLE_ENTRY_BYTES = 512 * 1024; // 512 KB
+export const STATIC_CACHE_MAX_ENTRY_BYTES = 1024 * 1024; // 1 MB
 const DEFAULT_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const MAX_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -19,10 +20,13 @@ const CACHEABLE_MIME_PREFIXES = [
   'font/',
   'text/css',
   'text/javascript',
+  'text/ecmascript',
   'application/javascript',
   'application/x-javascript',
+  'application/ecmascript',
   'application/font-',
   'application/vnd.ms-fontobject',
+  'application/wasm',
 ];
 
 export function isCacheablePublicAsset(params: {
@@ -87,7 +91,7 @@ export class StaticAssetCache {
     ttlMs: number,
     now: number = Date.now()
   ): void {
-    if (value.body.length === 0 || value.body.length > MAX_SINGLE_ENTRY_BYTES) return;
+    if (value.body.length === 0 || value.body.length > STATIC_CACHE_MAX_ENTRY_BYTES) return;
     if (value.body.length > this.maxBytes) return;
 
     const existing = this.entries.get(key);

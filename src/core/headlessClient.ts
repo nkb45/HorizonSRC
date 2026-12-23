@@ -1,11 +1,11 @@
-export type HeadlessEngineId = 'chromium' | 'firefox' | 'webkit';
+export type HeadlessEngineId = 'chromium' | 'obscura';
 
 export interface HeadlessEngineInfo {
   id: HeadlessEngineId;
   label: string;
   available: boolean;
   running: boolean;
-  streamingMode: 'cdp' | 'polling';
+  streamingMode: 'cdp';
   unavailableReason: string | null;
 }
 

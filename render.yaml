@@ -18,10 +18,11 @@ services:
         value: "true"
       - key: HEADLESS_ENABLED
         value: "true"
-      # Default engine: chromium | firefox | webkit (strictly 1 engine runs at a time)
-      # To install Firefox/WebKit in Render Docker, pass build arg PLAYWRIGHT_BROWSERS="chromium firefox webkit"
+      # Default engine: chromium | obscura (strictly 1 engine runs at a time)
       - key: HEADLESS_DEFAULT_ENGINE
         value: chromium
+      - key: OBSCURA_STEALTH
+        value: "true"
       # Keep Chromium sandbox enabled by default.
       # Only set to "true" if your host container lacks unprivileged user namespaces and Chromium fails to launch.
       - key: HEADLESS_NO_SANDBOX

@@ -11,10 +11,9 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps --no-audit --no-fund; else npm install --legacy-peer-deps --no-audit --no-fund; fi
 
-# Space-separated Playwright engines to install (e.g. "chromium" or "chromium firefox webkit")
-# Only 1 engine ever runs concurrently in memory; installing more only increases image size.
-ARG PLAYWRIGHT_BROWSERS=chromium
-RUN npx playwright install --with-deps ${PLAYWRIGHT_BROWSERS} \
+# Install Playwright Chromium headless-shell only (much smaller than full Chrome) + Obscura binary
+RUN npx playwright install --with-deps chromium --only-shell \
+    && node node_modules/obscura-node/dist/utils/postinstall.js \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy application source and build frontend assets

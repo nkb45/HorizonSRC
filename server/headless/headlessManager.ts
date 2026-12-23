@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import type { Browser, BrowserContext, BrowserType, CDPSession, Page, Route } from 'playwright';
-import { chromium, firefox, webkit } from 'playwright';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { getPlatformKey, loadObscura } from 'obscura-node';
+import type { Browser, BrowserContext, CDPSession, Page, Route } from 'playwright';
+import { chromium } from 'playwright';
 import { config } from '../config.ts';
 import { logger } from '../utils/logger.ts';
 import {
@@ -19,6 +22,8 @@ import type {
   HeadlessTabSnapshot,
 } from './headlessTypes.ts';
 
+const require = createRequire(import.meta.url);
+
 const DEFAULT_VIEWPORT = { width: 1280, height: 760 };
 const MIN_VIEWPORT = { width: 360, height: 320 };
 const MAX_VIEWPORT = { width: 1600, height: 1000 };
@@ -27,13 +32,11 @@ const HEAVY_RESOURCE_TYPES = new Set(['media']);
 const REAPER_INTERVAL_MS = 30_000;
 const MAX_TEXT_INPUT_LEN = 2000;
 
-const ENGINE_ORDER: readonly HeadlessEngineId[] = ['chromium', 'firefox', 'webkit'];
+const ENGINE_ORDER: readonly HeadlessEngineId[] = ['chromium', 'obscura'];
 const ENGINE_LABELS: Record<HeadlessEngineId, string> = {
   chromium: 'Chromium',
-  firefox: 'Firefox',
-  webkit: 'WebKit',
+  obscura: 'Obscura',
 };
-const POLL_INTERVAL_MS = 320;
 
 const KNOWN_CHROMIUM_FALLBACK_PATHS = [
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
@@ -42,8 +45,13 @@ const KNOWN_CHROMIUM_FALLBACK_PATHS = [
   '/usr/bin/google-chrome',
 ];
 
+const SYSTEM_FONT_DIRS = [
+  '/usr/share/fonts',
+  '/usr/local/share/fonts',
+];
+
 export function isValidHeadlessEngine(value: unknown): value is HeadlessEngineId {
-  return value === 'chromium' || value === 'firefox' || value === 'webkit';
+  return value === 'chromium' || value === 'obscura';
 }
 
 export class HeadlessError extends Error {
@@ -71,8 +79,6 @@ export interface HeadlessTabHandle {
   viewport: { width: number; height: number };
   lastActivityAt: number;
   screencastActive: boolean;
-  pollTimer: NodeJS.Timeout | null;
-  pollInFlight: boolean;
   screencastConsumers: Set<FrameConsumer>;
   frameListener: ((params: { data: string; sessionId: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) => void) | null;
 }
@@ -102,45 +108,64 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(safe)));
 }
 
-function getBrowserType(engine: HeadlessEngineId): BrowserType {
-  if (engine === 'firefox') return firefox;
-  if (engine === 'webkit') return webkit;
-  return chromium;
-}
-
-function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
-  const overridePath =
-    engine === 'firefox'
-      ? config.headlessFirefoxExecutablePath
-      : engine === 'webkit'
-        ? config.headlessWebkitExecutablePath
-        : config.headlessExecutablePath;
+function resolveObscuraExecutable(): string | null {
+  const overridePath = config.obscuraExecutablePath;
   if (overridePath && fs.existsSync(overridePath)) {
     return overridePath;
   }
 
   try {
-    const defaultPath = getBrowserType(engine).executablePath();
+    const pkgDir = path.dirname(require.resolve('obscura-node/package.json'));
+    const binaryName = process.platform === 'win32' ? 'obscura.exe' : 'obscura';
+    const candidate = path.join(pkgDir, 'dist', 'utils', 'binaries', getPlatformKey(), binaryName);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // ignore resolution error
+  }
+  return null;
+}
+
+function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
+  if (engine === 'obscura') {
+    return resolveObscuraExecutable();
+  }
+
+  const overridePath = config.headlessExecutablePath;
+  if (overridePath && fs.existsSync(overridePath)) {
+    return overridePath;
+  }
+
+  for (const candidate of KNOWN_CHROMIUM_FALLBACK_PATHS) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const defaultPath = chromium.executablePath();
     if (defaultPath && fs.existsSync(defaultPath)) {
       return defaultPath;
     }
   } catch {
     // ignore path resolution error
   }
-
-  if (engine === 'chromium') {
-    for (const candidate of KNOWN_CHROMIUM_FALLBACK_PATHS) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  }
   return null;
+}
+
+interface ObscuraProcessHandle {
+  endpoint: string;
+  wsEndpoint: string;
+  token: string | undefined;
+  pid: number | undefined;
+  close: () => Promise<void>;
 }
 
 class HeadlessBrowserManager {
   private browser: Browser | null = null;
   private activeEngine: HeadlessEngineId | null = null;
+  private obscuraHandle: ObscuraProcessHandle | null = null;
   private browserLaunching: Promise<Browser> | null = null;
   private launchingEngine: HeadlessEngineId | null = null;
   private browserVersion: string | null = null;
@@ -182,7 +207,7 @@ class HeadlessBrowserManager {
         label: ENGINE_LABELS[id],
         available: engineAvailable,
         running: runningEngine === id,
-        streamingMode: id === 'chromium' ? 'cdp' : 'polling',
+        streamingMode: 'cdp',
         unavailableReason: !config.headlessEnabled
           ? 'Disabled by server configuration.'
           : !execPath
@@ -200,7 +225,7 @@ class HeadlessBrowserManager {
     if (!config.headlessEnabled) {
       unavailableReason = 'Headless Browser is disabled by server configuration.';
     } else if (!anyAvailable) {
-      unavailableReason = 'No Playwright browser binary is installed in this environment.';
+      unavailableReason = 'No headless browser binary is installed in this environment.';
     } else if (this.lastUnavailableReason) {
       unavailableReason = this.lastUnavailableReason;
     }
@@ -227,18 +252,22 @@ class HeadlessBrowserManager {
   }
 
   private async closeCurrentBrowser(): Promise<void> {
-    if (!this.browser) {
-      this.activeEngine = null;
-      this.browserVersion = null;
-      return;
-    }
-    const b = this.browser;
     const prevEngine = this.activeEngine;
+    const b = this.browser;
+    const obs = this.obscuraHandle;
     this.browser = null;
     this.activeEngine = null;
+    this.obscuraHandle = null;
     this.browserVersion = null;
-    await b.close().catch(() => {});
-    logger.info('headless.browser.closed', { engine: prevEngine ?? 'unknown' });
+    if (b) {
+      await b.close().catch(() => {});
+    }
+    if (obs) {
+      await obs.close().catch(() => {});
+    }
+    if (b || obs) {
+      logger.info('headless.browser.closed', { engine: prevEngine ?? 'unknown' });
+    }
   }
 
   private async destroyAllSessions(): Promise<void> {
@@ -247,6 +276,76 @@ class HeadlessBrowserManager {
       await this.destroySession(sid);
     }
     await this.closeCurrentBrowser();
+  }
+
+  private async launchEngineInstance(engine: HeadlessEngineId, execPath: string): Promise<Browser> {
+    if (engine === 'obscura') {
+      const fontDir = SYSTEM_FONT_DIRS.filter((dir) => fs.existsSync(dir));
+      const obs = await loadObscura({
+        stealth: config.obscuraStealth,
+        fontDir,
+        startupTimeoutMs: 15_000,
+        env: config.obscuraExecutablePath
+          ? { OBSCURA_BINARY_PATH: config.obscuraExecutablePath }
+          : undefined,
+      });
+      this.obscuraHandle = obs;
+      try {
+        return await chromium.connectOverCDP(obs.endpoint, { timeout: 15_000 });
+      } catch (err) {
+        this.obscuraHandle = null;
+        await obs.close().catch(() => {});
+        throw err;
+      }
+    }
+
+    const args: string[] = [
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--in-process-gpu',
+      '--disable-software-rasterizer',
+      '--disable-accelerated-2d-canvas',
+      '--disable-webgl',
+      '--disable-webgl2',
+      '--disable-3d-apis',
+      '--disable-extensions',
+      '--disable-component-extensions-with-background-pages',
+      '--disable-background-networking',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-sync',
+      '--disable-component-update',
+      '--disable-domain-reliability',
+      '--disable-client-side-phishing-detection',
+      '--disable-default-apps',
+      '--disable-breakpad',
+      '--disable-hang-monitor',
+      '--disable-ipc-flooding-protection',
+      '--disable-smooth-scrolling',
+      '--disable-site-isolation-trials',
+      '--metrics-recording-only',
+      '--mute-audio',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--no-pings',
+      '--password-store=basic',
+      '--use-mock-keychain',
+      '--disk-cache-size=1',
+      '--media-cache-size=1',
+      '--renderer-process-limit=1',
+      '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,AudioServiceOutOfProcess,FedCm,Topics,IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,SubresourceFilter,SafeBrowsing',
+      '--js-flags=--max-old-space-size=256',
+    ];
+    if (config.headlessNoSandbox) {
+      args.push('--no-sandbox', '--disable-setuid-sandbox');
+    }
+
+    return chromium.launch({
+      executablePath: execPath,
+      headless: true,
+      args,
+      timeout: 25_000,
+    });
   }
 
   private async ensureBrowser(engine: HeadlessEngineId): Promise<Browser> {
@@ -298,36 +397,8 @@ class HeadlessBrowserManager {
       );
     }
 
-    const args: string[] = [];
-    if (engine === 'chromium') {
-      args.push(
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-software-rasterizer',
-        '--disable-extensions',
-        '--disable-background-networking',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--disable-sync',
-        '--metrics-recording-only',
-        '--mute-audio',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--js-flags=--max-old-space-size=384'
-      );
-      if (config.headlessNoSandbox) {
-        args.push('--no-sandbox', '--disable-setuid-sandbox');
-      }
-    }
-
     this.launchingEngine = engine;
-    this.browserLaunching = getBrowserType(engine)
-      .launch({
-        executablePath: execPath,
-        headless: true,
-        args,
-        timeout: 25_000,
-      })
+    this.browserLaunching = this.launchEngineInstance(engine, execPath)
       .then((instance) => {
         this.browser = instance;
         this.activeEngine = engine;
@@ -348,6 +419,11 @@ class HeadlessBrowserManager {
             this.browser = null;
             this.activeEngine = null;
             this.browserVersion = null;
+            const obs = this.obscuraHandle;
+            this.obscuraHandle = null;
+            if (obs) {
+              void obs.close().catch(() => {});
+            }
           }
           const existing = Array.from(this.sessions.values());
           this.sessions.clear();
@@ -368,7 +444,10 @@ class HeadlessBrowserManager {
       .catch((err) => {
         const msg = err instanceof Error ? err.message : `Failed to launch ${ENGINE_LABELS[engine]}`;
         this.lastUnavailableReason = sanitizeDiagnosticText(msg);
-        logger.error('headless.browser.launch_failed', { engine, reason: this.lastUnavailableReason });
+        logger.error('headless.browser.launch_failed', {
+          engine,
+          reason: this.lastUnavailableReason,
+        });
         throw new HeadlessError(
           'CHROMIUM_LAUNCH_FAILED',
           `Could not start Headless ${ENGINE_LABELS[engine]} in this environment.`,
@@ -441,9 +520,15 @@ class HeadlessBrowserManager {
   async createSession(
     options: { engine?: HeadlessEngineId; replaceActive?: boolean } = {}
   ): Promise<HeadlessSessionInfo> {
+    if (options.engine !== undefined && !isValidHeadlessEngine(options.engine)) {
+      throw new HeadlessError(
+        'INVALID_ENGINE',
+        'Unsupported browser engine. Use chromium or obscura.',
+        400
+      );
+    }
     const requestedEngine: HeadlessEngineId = options.engine ?? config.headlessDefaultEngine;
 
-    // Validate requested binary availability BEFORE closing any currently running session
     if (!config.headlessEnabled) {
       throw new HeadlessError(
         'HEADLESS_DISABLED',
@@ -676,8 +761,6 @@ class HeadlessBrowserManager {
       viewport: { ...DEFAULT_VIEWPORT },
       lastActivityAt: Date.now(),
       screencastActive: false,
-      pollTimer: null,
-      pollInFlight: false,
       screencastConsumers: new Set(),
       frameListener: null,
     };
@@ -938,44 +1021,6 @@ class HeadlessBrowserManager {
   private async startScreencast(session: HeadlessSession, tab: HeadlessTabHandle): Promise<void> {
     if (tab.screencastActive) return;
 
-    // Non-Chromium engines (Firefox / WebKit) lack CDP Page.startScreencast; use bounded JPEG polling
-    if (session.engine !== 'chromium') {
-      tab.screencastActive = true;
-      tab.pollTimer = setInterval(() => {
-        if (!tab.screencastActive || tab.screencastConsumers.size === 0 || tab.pollInFlight) {
-          return;
-        }
-        tab.pollInFlight = true;
-        void tab.page
-          .screenshot({
-            type: 'jpeg',
-            quality: config.headlessScreencastQuality,
-            fullPage: false,
-            timeout: 4000,
-          })
-          .then((buf) => {
-            const ts = Date.now();
-            const b64 = buf.toString('base64');
-            for (const consumer of tab.screencastConsumers) {
-              consumer.onFrame({
-                data: b64,
-                width: tab.viewport.width,
-                height: tab.viewport.height,
-                ts,
-              });
-            }
-          })
-          .catch(() => {
-            // ignore transient navigation/close screenshot errors
-          })
-          .finally(() => {
-            tab.pollInFlight = false;
-          });
-      }, POLL_INTERVAL_MS);
-      if (typeof tab.pollTimer.unref === 'function') tab.pollTimer.unref();
-      return;
-    }
-
     try {
       if (!tab.cdp) {
         tab.cdp = await session.context.newCDPSession(tab.page);
@@ -1016,11 +1061,6 @@ class HeadlessBrowserManager {
   }
 
   private async stopScreencast(tab: HeadlessTabHandle): Promise<void> {
-    if (tab.pollTimer) {
-      clearInterval(tab.pollTimer);
-      tab.pollTimer = null;
-      tab.pollInFlight = false;
-    }
     if (!tab.cdp) {
       tab.screencastActive = false;
       return;
@@ -1165,11 +1205,7 @@ class HeadlessBrowserManager {
     for (const sid of ids) {
       await this.destroySession(sid);
     }
-    if (this.browser) {
-      const b = this.browser;
-      this.browser = null;
-      await b.close().catch(() => {});
-    }
+    await this.closeCurrentBrowser();
   }
 }
 

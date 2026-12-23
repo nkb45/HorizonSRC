@@ -2,9 +2,12 @@ import express, { Router } from 'express';
 import { config } from '../config.ts';
 import {
   BrowserProxyAuthError,
+  type BrowserAssetStreamResult,
   handleBrowserApiProxyRequest,
   handleBrowserApiStreamRequest,
+  handleBrowserAssetStreamByTargetUrl,
   handleBrowserAssetStreamRequest,
+  handleBrowserDownloadStreamByTargetUrl,
   handleBrowserDownloadStreamRequest,
   handleBrowserEventSourceRequest,
   handleBrowserPageRequest,
@@ -17,6 +20,7 @@ import {
   ResponseTooLargeError,
 } from '../security/ssrfFetcher.ts';
 import { InvalidTargetUrlError, validateTargetUrl } from '../security/urlValidator.ts';
+import { sendMaybeCompressed } from '../utils/httpCompression.ts';
 import { logger } from '../utils/logger.ts';
 import { proxyDiagnostics } from '../utils/proxyDiagnostics.ts';
 
@@ -253,6 +257,47 @@ function sendHtmlError(
     );
 }
 
+async function sendAssetStreamResult(
+  req: express.Request,
+  res: express.Response,
+  result: BrowserAssetStreamResult
+): Promise<void> {
+  applyBrowserIsolationHeaders(res, false);
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+  if (result.kind === 'buffered') {
+    if (result.cacheControl) {
+      res.setHeader('Cache-Control', result.cacheControl);
+    }
+    if (result.etag) res.setHeader('ETag', result.etag);
+    if (result.lastModified) res.setHeader('Last-Modified', result.lastModified);
+    await sendMaybeCompressed(req, res, result.statusCode, result.contentType, result.body);
+    return;
+  }
+
+  if (result.cacheControl) {
+    res.setHeader('Cache-Control', result.cacheControl);
+  }
+  if (result.headers['accept-ranges']) res.setHeader('Accept-Ranges', result.headers['accept-ranges']);
+  if (result.headers['content-range']) res.setHeader('Content-Range', result.headers['content-range']);
+  if (result.headers['etag']) res.setHeader('ETag', result.headers['etag']);
+  if (result.headers['last-modified']) res.setHeader('Last-Modified', result.headers['last-modified']);
+  if (!result.decompressed && result.headers['content-length']) {
+    res.setHeader('Content-Length', result.headers['content-length']);
+  }
+  res.status(result.statusCode).setHeader('Content-Type', result.contentType);
+
+  res.on('close', () => {
+    if (!res.writableEnded) result.abort();
+  });
+  result.stream.on('error', () => {
+    result.abort();
+    if (!res.headersSent) res.status(502).end();
+    else res.end();
+  });
+  result.stream.pipe(res);
+}
+
 const FETCH_EXPOSED_HEADERS =
   'X-Horizon-Status, X-Horizon-Status-Text, X-Horizon-Final-Url, X-Horizon-Headers, X-Horizon-Proxy-Error';
 
@@ -368,14 +413,90 @@ export function createBrowserProxyRouter(): Router {
     }
   });
 
-  // GET /browser/resolve?bsid=...&kind=asset|page|download&url=<url>&btab=<tab>
-  // Allows dynamic JS DOM mutations (setAttribute / .src / MutationObserver) to obtain encrypted proxy URLs synchronously.
-  router.get('/browser/resolve', (req, res) => {
+  router.options('/browser/resolve', (req, res) => {
+    const ok = applyScopedCors(req, res, { allowNullOrigin: true, methods: 'GET, HEAD, OPTIONS' });
+    res.status(ok ? 204 : 403).end();
+  });
+
+  // GET /browser/resolve?bsid=...&kind=asset|page|download&url=<url>&btab=<tab>[&direct=1]
+  // With direct=1 (asset/download), serves directly in 1 roundtrip; otherwise returns 302 redirect.
+  router.get('/browser/resolve', async (req, res) => {
     const startedAt = Date.now();
     const bsid = typeof req.query.bsid === 'string' ? req.query.bsid.trim() : '';
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const kind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : 'asset';
     const tabId = typeof req.query.btab === 'string' ? req.query.btab.trim().slice(0, 80) : '';
+    const direct = req.query.direct === '1';
+
+    if (direct) {
+      if (!applyScopedCors(req, res, { allowNullOrigin: true, methods: 'GET, HEAD, OPTIONS' })) {
+        applyBrowserIsolationHeaders(res, false);
+        res.status(403).type('text/plain').send('Origin not allowed');
+        return;
+      }
+
+      if (!bsid || !rawUrl) {
+        applyBrowserIsolationHeaders(res, false);
+        res.status(400).type('text/plain').send('Missing asset routing parameters');
+        return;
+      }
+
+      const abortController = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      try {
+        if (kind === 'download') {
+          const dl = await handleBrowserDownloadStreamByTargetUrl({
+            sessionId: bsid,
+            targetUrl: rawUrl,
+            signal: abortController.signal,
+          });
+          applyBrowserIsolationHeaders(res, false);
+          res.setHeader('Content-Type', dl.contentType);
+          res.setHeader('Content-Disposition', dl.contentDisposition);
+          if (dl.contentLength) res.setHeader('Content-Length', dl.contentLength);
+          res.status(dl.statusCode);
+          res.on('close', () => {
+            if (!res.writableEnded) dl.abort();
+          });
+          dl.stream.on('error', () => {
+            dl.abort();
+            if (!res.headersSent) res.status(502).end();
+            else res.end();
+          });
+          dl.stream.pipe(res);
+          return;
+        }
+
+        if (kind === 'asset') {
+          const result = await handleBrowserAssetStreamByTargetUrl({
+            sessionId: bsid,
+            targetUrl: rawUrl,
+            rangeHeader: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+            ifNoneMatch:
+              typeof req.headers['if-none-match'] === 'string'
+                ? req.headers['if-none-match']
+                : undefined,
+            ifModifiedSince:
+              typeof req.headers['if-modified-since'] === 'string'
+                ? req.headers['if-modified-since']
+                : undefined,
+            signal: abortController.signal,
+          });
+          await sendAssetStreamResult(req, res, result);
+          return;
+        }
+      } catch (err) {
+        if (abortController.signal.aborted || res.headersSent) return;
+        const classified = classifyError(err);
+        applyBrowserIsolationHeaders(res, false);
+        if (classified.status === 503) res.setHeader('Retry-After', '1');
+        res.status(classified.status).type('text/plain').send(classified.message);
+        return;
+      }
+    }
 
     const session = browserSessionStore.getSession(bsid);
     if (!session) {
@@ -472,19 +593,19 @@ export function createBrowserProxyRouter(): Router {
 
       if (result.kind === 'html') {
         applyBrowserIsolationHeaders(res, true, proxyOrigin);
-        res.status(result.statusCode).type('text/html; charset=utf-8').send(result.html);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/html; charset=utf-8', result.html);
         return;
       }
       if (result.kind === 'css') {
         applyBrowserIsolationHeaders(res, false);
-        res.status(result.statusCode).type('text/css; charset=utf-8').send(result.css);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/css; charset=utf-8', result.css);
         return;
       }
       applyBrowserIsolationHeaders(res, false);
       if (result.contentDisposition) {
         res.setHeader('Content-Disposition', result.contentDisposition);
       }
-      res.status(result.statusCode).setHeader('Content-Type', result.contentType).send(result.body);
+      await sendMaybeCompressed(req, res, result.statusCode, result.contentType, result.body);
     } catch (err) {
       if (abortController.signal.aborted || res.headersSent) return;
       const classified = classifyError(err);
@@ -556,19 +677,19 @@ export function createBrowserProxyRouter(): Router {
 
       if (result.kind === 'html') {
         applyBrowserIsolationHeaders(res, true, proxyOrigin);
-        res.status(result.statusCode).type('text/html; charset=utf-8').send(result.html);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/html; charset=utf-8', result.html);
         return;
       }
       if (result.kind === 'css') {
         applyBrowserIsolationHeaders(res, false);
-        res.status(result.statusCode).type('text/css; charset=utf-8').send(result.css);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/css; charset=utf-8', result.css);
         return;
       }
       applyBrowserIsolationHeaders(res, false);
       if (result.contentDisposition) {
         res.setHeader('Content-Disposition', result.contentDisposition);
       }
-      res.status(result.statusCode).setHeader('Content-Type', result.contentType).send(result.body);
+      await sendMaybeCompressed(req, res, result.statusCode, result.contentType, result.body);
     } catch (err) {
       if (abortController.signal.aborted || res.headersSent) return;
       const classified = classifyError(err);
@@ -579,6 +700,12 @@ export function createBrowserProxyRouter(): Router {
       });
       sendHtmlError(res, tabId, classified, proxyOrigin);
     }
+  });
+
+  // OPTIONS preflight for /browser/asset
+  router.options('/browser/asset', (req, res) => {
+    const ok = applyScopedCors(req, res, { allowNullOrigin: true, methods: 'GET, HEAD, OPTIONS' });
+    res.status(ok ? 204 : 403).end();
   });
 
   // GET /browser/asset?bsid=...&u=<enc> (streaming-first, Range-aware, scoped CORS)
@@ -613,37 +740,7 @@ export function createBrowserProxyRouter(): Router {
         signal: abortController.signal,
       });
 
-      applyBrowserIsolationHeaders(res, false);
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-
-      if (result.kind === 'buffered') {
-        if (result.cacheControl) {
-          res.setHeader('Cache-Control', result.cacheControl);
-        }
-        if (result.etag) res.setHeader('ETag', result.etag);
-        if (result.lastModified) res.setHeader('Last-Modified', result.lastModified);
-        res.status(result.statusCode).setHeader('Content-Type', result.contentType).send(result.body);
-        return;
-      }
-
-      if (result.headers['accept-ranges']) res.setHeader('Accept-Ranges', result.headers['accept-ranges']);
-      if (result.headers['content-range']) res.setHeader('Content-Range', result.headers['content-range']);
-      if (result.headers['etag']) res.setHeader('ETag', result.headers['etag']);
-      if (result.headers['last-modified']) res.setHeader('Last-Modified', result.headers['last-modified']);
-      if (!result.decompressed && result.headers['content-length']) {
-        res.setHeader('Content-Length', result.headers['content-length']);
-      }
-      res.status(result.statusCode).setHeader('Content-Type', result.contentType);
-
-      res.on('close', () => {
-        if (!res.writableEnded) result.abort();
-      });
-      result.stream.on('error', () => {
-        result.abort();
-        if (!res.headersSent) res.status(502).end();
-        else res.end();
-      });
-      result.stream.pipe(res);
+      await sendAssetStreamResult(req, res, result);
     } catch (err) {
       if (abortController.signal.aborted || res.headersSent) return;
       const classified = classifyError(err);

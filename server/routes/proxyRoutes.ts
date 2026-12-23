@@ -8,6 +8,7 @@ import {
 import { SsrfBlockedError } from '../security/ipGuard.ts';
 import { FetchTimeoutError, ResponseTooLargeError } from '../security/ssrfFetcher.ts';
 import { InvalidTargetUrlError } from '../security/urlValidator.ts';
+import { sendMaybeCompressed } from '../utils/httpCompression.ts';
 import { logger } from '../utils/logger.ts';
 
 function escapeHtml(input: string): string {
@@ -120,18 +121,18 @@ export function createProxyRouter(historyRepo: HistoryRepository): Router {
 
       if (result.kind === 'html') {
         applyProxyIsolationHeaders(res, true);
-        res.status(result.statusCode).type('text/html; charset=utf-8').send(result.html);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/html; charset=utf-8', result.html);
         return;
       }
 
       if (result.kind === 'css') {
         applyProxyIsolationHeaders(res, false);
-        res.status(result.statusCode).type('text/css; charset=utf-8').send(result.css);
+        await sendMaybeCompressed(req, res, result.statusCode, 'text/css; charset=utf-8', result.css);
         return;
       }
 
       applyProxyIsolationHeaders(res, false);
-      res.status(result.statusCode).setHeader('Content-Type', result.contentType).send(result.body);
+      await sendMaybeCompressed(req, res, result.statusCode, result.contentType, result.body);
     } catch (err) {
       const classified = classifyProxyError(err);
       logger.warn('proxy.page.blocked_or_failed', {
@@ -172,12 +173,19 @@ export function createProxyRouter(historyRepo: HistoryRepository): Router {
     }
 
     try {
-      const result = await handleAssetProxy(sid, token);
+      const ifNoneMatch =
+        typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+      const result = await handleAssetProxy(sid, token, ifNoneMatch);
       applyProxyIsolationHeaders(res, false);
+      if (result.cacheControl) {
+        res.setHeader('Cache-Control', result.cacheControl);
+      }
+      if (result.etag) res.setHeader('ETag', result.etag);
+      if (result.lastModified) res.setHeader('Last-Modified', result.lastModified);
       // Allow opaque-origin ('null') sandboxed proxy iframes to load proxied fonts/assets
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.status(result.statusCode).setHeader('Content-Type', result.contentType).send(result.body);
+      await sendMaybeCompressed(req, res, result.statusCode, result.contentType, result.body);
     } catch (err) {
       const classified = classifyProxyError(err);
       logger.warn('proxy.asset.failed', { code: classified.code, status: classified.status });

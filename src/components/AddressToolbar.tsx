@@ -81,12 +81,7 @@ export function AddressToolbar({
     onSubmitUrl(urlInput);
   };
 
-  const engineLabel =
-    headlessEngine === 'firefox'
-      ? 'Firefox'
-      : headlessEngine === 'webkit'
-        ? 'WebKit'
-        : 'Chromium';
+  const engineLabel = headlessEngine === 'obscura' ? 'Obscura' : 'Chromium';
   const sessionTitle =
     mode === 'headless'
       ? `Headless ${engineLabel} isolated session`

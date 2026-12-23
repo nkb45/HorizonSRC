@@ -107,7 +107,7 @@ describe('headlessRoutes & /api/health', () => {
     });
     assert.equal(resSame.status, 200);
   });
-  it('lists all 3 engines and rejects unsupported engine IDs cleanly', async () => {
+  it('lists chromium and obscura engines and rejects unsupported engine IDs cleanly', async () => {
     const statusRes = await fetch(`${baseUrl}/api/headless/status`, {
       headers: { Origin: baseUrl },
     });
@@ -116,14 +116,16 @@ describe('headlessRoutes & /api/health', () => {
       status: { engines: Array<{ id: string; available: boolean; streamingMode: string }> };
     };
     const ids = body.status.engines.map((e) => e.id);
-    assert.deepEqual(ids, ['chromium', 'firefox', 'webkit']);
+    assert.deepEqual(ids, ['chromium', 'obscura']);
 
-    const badEngineRes = await fetch(`${baseUrl}/api/headless/session`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ engine: 'edge-invalid' }),
-    });
-    assert.equal(badEngineRes.status, 400);
+    for (const unsupported of ['firefox', 'webkit', 'edge-invalid']) {
+      const badEngineRes = await fetch(`${baseUrl}/api/headless/session`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine: unsupported }),
+      });
+      assert.equal(badEngineRes.status, 400);
+    }
   });
 });
 
@@ -152,14 +154,20 @@ describe('headlessManager real Chromium integration', () => {
         (err: unknown) => err instanceof HeadlessError && err.code === 'URL_BLOCKED'
       );
 
-      // Uninstalled engines must fail cleanly with ENGINE_UNAVAILABLE without disturbing Chromium
-      const ffInfo = headlessManager.getStatus().engines.find((e) => e.id === 'firefox');
-      if (ffInfo && !ffInfo.available) {
+      // Non-supported engines must be rejected cleanly with INVALID_ENGINE without disturbing Chromium
+      await assert.rejects(
+        () => headlessManager.createSession({ engine: 'firefox' as never }),
+        (err: unknown) => err instanceof HeadlessError && err.code === 'INVALID_ENGINE'
+      );
+      assert.equal(headlessManager.getStatus().activeEngine, 'chromium');
+
+      // Launching obscura without replaceActive while chromium is active must throw ENGINE_CONFLICT
+      const obsInfo = headlessManager.getStatus().engines.find((e) => e.id === 'obscura');
+      if (obsInfo?.available) {
         await assert.rejects(
-          () => headlessManager.createSession({ engine: 'firefox', replaceActive: true }),
-          (err: unknown) => err instanceof HeadlessError && err.code === 'ENGINE_UNAVAILABLE'
+          () => headlessManager.createSession({ engine: 'obscura', replaceActive: false }),
+          (err: unknown) => err instanceof HeadlessError && err.code === 'ENGINE_CONFLICT'
         );
-        assert.equal(headlessManager.getStatus().activeEngine, 'chromium');
       }
 
       // Access internal pages solely inside test harness to verify real JS, click, typing, scroll, and cookie isolation
@@ -235,6 +243,59 @@ describe('headlessManager real Chromium integration', () => {
     } finally {
       await headlessManager.destroySession(s1.sessionId);
       await headlessManager.destroySession(s2.sessionId);
+    }
+
+    const afterStatus = headlessManager.getStatus();
+    assert.equal(afterStatus.activeSessions, 0);
+    assert.equal(afterStatus.browserRunning, false);
+    assert.equal(afterStatus.activeEngine, null);
+  });
+
+  it('launches Obscura engine, enforces 1-active-engine lock, executes JS/DOM/screenshot, and cleans up', async (t) => {
+    const obsInfo = headlessManager.getStatus().engines.find((e) => e.id === 'obscura');
+    if (!obsInfo?.available) {
+      t.skip(obsInfo?.unavailableReason || 'Obscura binary not installed');
+      return;
+    }
+
+    const obsSession = await headlessManager.createSession({ engine: 'obscura', replaceActive: true });
+    try {
+      assert.equal(obsSession.engine, 'obscura');
+      assert.equal(headlessManager.getStatus().activeEngine, 'obscura');
+
+      // Launching chromium without replaceActive must fail cleanly with ENGINE_CONFLICT
+      await assert.rejects(
+        () => headlessManager.createSession({ engine: 'chromium', replaceActive: false }),
+        (err: unknown) => err instanceof HeadlessError && err.code === 'ENGINE_CONFLICT'
+      );
+
+      const tab = await headlessManager.createTab(obsSession.sessionId);
+      await assert.rejects(
+        () => headlessManager.navigateTab(obsSession.sessionId, tab.tabId, 'http://127.0.0.1:80/'),
+        (err: unknown) => err instanceof HeadlessError && err.code === 'URL_BLOCKED'
+      );
+
+      const handle = headlessManager.getTab(obsSession.sessionId, tab.tabId);
+      await handle.tab.page.setContent(`<!doctype html><html><head><title>Obscura Test</title></head><body>
+        <button id="btn" onclick="document.getElementById('out').textContent='OBS_OK'">Run</button>
+        <div id="out">INIT</div>
+      </body></html>`);
+
+      const btnBox = await handle.tab.page.locator('#btn').boundingBox();
+      assert.ok(btnBox, 'Obscura button bounding box must exist');
+      await headlessManager.handleCommand(obsSession.sessionId, tab.tabId, {
+        type: 'click',
+        x: btnBox.x + btnBox.width / 2,
+        y: btnBox.y + btnBox.height / 2,
+      });
+      assert.equal(await handle.tab.page.textContent('#out'), 'OBS_OK');
+
+      const shot = await headlessManager.captureScreenshot(obsSession.sessionId, tab.tabId);
+      assert.ok(shot.byteLength > 500, 'Expected non-empty JPEG screenshot from Obscura');
+      assert.equal(shot[0], 0xff);
+      assert.equal(shot[1], 0xd8);
+    } finally {
+      await headlessManager.destroySession(obsSession.sessionId);
     }
 
     const afterStatus = headlessManager.getStatus();

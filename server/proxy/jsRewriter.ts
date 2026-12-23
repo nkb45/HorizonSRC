@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import * as acorn from 'acorn';
 import { isAlreadyProxiedPath, resolveSafeUrl, rewriteUrlPreservingFragment } from './cssRewriter.ts';
 
@@ -16,14 +17,38 @@ export interface JsRewriteResult {
   parseError?: string;
 }
 
-interface RangeEdit {
-  start: number;
-  end: number;
-  replacement: string;
-}
+type CachedEdit =
+  | {
+      start: number;
+      end: number;
+      kind: 'url';
+      resolvedUrl: string;
+    }
+  | {
+      start: number;
+      end: number;
+      kind: 'raw';
+      replacement: string;
+    };
+
+type AstCacheEntry =
+  | { kind: 'unmodified' }
+  | { kind: 'error'; parseError: string }
+  | { kind: 'edits'; edits: CachedEdit[] };
 
 const REWRITTEN_MARKER = '/*__hz_rw__*/';
 const DEFAULT_MAX_BYTES = 1536 * 1024; // 1.5 MB
+const MAX_AST_CACHE_ENTRIES = 160;
+
+const astPlanCache = new Map<string, AstCacheEntry>();
+
+export function clearJsAstCache(): void {
+  astPlanCache.clear();
+}
+
+const HAS_IMPORT_OR_EXPORT = /\b(?:import|export)\b/;
+const HAS_LOCATION_TOKEN = /\blocation\b/;
+const HAS_LOCATION_MUTATION_PROP = /\b(?:assign|replace|href)\b/;
 
 interface AstNode {
   type: string;
@@ -74,13 +99,14 @@ function isLocationMemberObject(node: AstNode): boolean {
 
 function walkAst(node: AstNode, visitor: (n: AstNode) => void): void {
   visitor(node);
-  for (const key of Object.keys(node)) {
+  for (const key in node) {
     if (key === 'start' || key === 'end' || key === 'type' || key === 'loc' || key === 'range') {
       continue;
     }
     const child = node[key];
     if (Array.isArray(child)) {
-      for (const item of child) {
+      for (let i = 0; i < child.length; i++) {
+        const item = child[i];
         if (isAstNode(item)) {
           walkAst(item, visitor);
         }
@@ -113,11 +139,7 @@ function parseJsSafely(code: string, mode: JsRewriteMode): { ast: AstNode; sourc
   }
 }
 
-function rewriteLiteralModuleSpecifier(
-  rawSpec: string,
-  baseUrl: string,
-  buildAssetUrl: (resolvedUrl: string) => string
-): string | null {
+function resolveLiteralModuleSpecifier(rawSpec: string, baseUrl: string): string | null {
   if (!isRelativeOrAbsoluteUrlSpecifier(rawSpec) || isAlreadyProxiedPath(rawSpec)) {
     return null;
   }
@@ -125,7 +147,51 @@ function rewriteLiteralModuleSpecifier(
   if (!resolved || resolved.startsWith('data:')) {
     return null;
   }
-  return rewriteUrlPreservingFragment(resolved, buildAssetUrl);
+  return resolved;
+}
+
+function getAstCacheKey(code: string, baseUrl: string, mode: JsRewriteMode): string {
+  return crypto
+    .createHash('sha256')
+    .update(mode)
+    .update('\0')
+    .update(baseUrl)
+    .update('\0')
+    .update(code)
+    .digest('base64url');
+}
+
+function setAstCache(key: string, entry: AstCacheEntry): void {
+  if (astPlanCache.size >= MAX_AST_CACHE_ENTRIES) {
+    const oldest = astPlanCache.keys().next().value;
+    if (oldest) astPlanCache.delete(oldest);
+  }
+  astPlanCache.set(key, entry);
+}
+
+function applyCachedEdits(
+  code: string,
+  edits: CachedEdit[],
+  buildAssetUrl: (resolvedUrl: string) => string
+): string {
+  const urlMemo = new Map<string, string>();
+  const resolveMemoized = (resolvedUrl: string): string => {
+    let rewritten = urlMemo.get(resolvedUrl);
+    if (rewritten === undefined) {
+      rewritten = rewriteUrlPreservingFragment(resolvedUrl, buildAssetUrl);
+      urlMemo.set(resolvedUrl, rewritten);
+    }
+    return JSON.stringify(rewritten);
+  };
+
+  let output = code;
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const edit = edits[i];
+    const replacement =
+      edit.kind === 'url' ? resolveMemoized(edit.resolvedUrl) : edit.replacement;
+    output = output.slice(0, edit.start) + replacement + output.slice(edit.end);
+  }
+  return `${REWRITTEN_MARKER}${output}`;
 }
 
 /**
@@ -153,27 +219,46 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
     return { code, modified: false };
   }
 
-  // Fast-path skip when none of the target tokens appear anywhere in source
-  if (
-    !code.includes('import') &&
-    !code.includes('export') &&
-    !code.includes('location')
-  ) {
+  // Fast-path skip when none of the target tokens appear as standalone identifiers/keywords
+  const hasModuleSyntax = HAS_IMPORT_OR_EXPORT.test(code);
+  const hasLocationMutation =
+    HAS_LOCATION_TOKEN.test(code) && HAS_LOCATION_MUTATION_PROP.test(code);
+  if (!hasModuleSyntax && !hasLocationMutation) {
     return { code, modified: false };
+  }
+
+  const mode = options.mode ?? 'auto';
+  const cacheKey = getAstCacheKey(code, options.baseUrl, mode);
+  const cached = astPlanCache.get(cacheKey);
+  if (cached) {
+    astPlanCache.delete(cacheKey);
+    astPlanCache.set(cacheKey, cached);
+    if (cached.kind === 'unmodified') {
+      return { code, modified: false };
+    }
+    if (cached.kind === 'error') {
+      return { code, modified: false, parseError: cached.parseError };
+    }
+    return {
+      code: applyCachedEdits(code, cached.edits, options.buildAssetUrl),
+      modified: true,
+    };
   }
 
   let parsed: { ast: AstNode; sourceType: 'module' | 'script' };
   try {
-    parsed = parseJsSafely(code, options.mode ?? 'auto');
+    parsed = parseJsSafely(code, mode);
   } catch (err) {
+    const parseError = err instanceof Error ? err.message : 'JS parse failed';
+    setAstCache(cacheKey, { kind: 'error', parseError });
     return {
       code,
       modified: false,
-      parseError: err instanceof Error ? err.message : 'JS parse failed',
+      parseError,
     };
   }
 
-  const edits: RangeEdit[] = [];
+  const edits: CachedEdit[] = [];
 
   walkAst(parsed.ast, (node) => {
     // 1. Static import / export ... from "specifier"
@@ -185,16 +270,13 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
       node.source.type === 'Literal' &&
       typeof node.source.value === 'string'
     ) {
-      const rewritten = rewriteLiteralModuleSpecifier(
-        node.source.value,
-        options.baseUrl,
-        options.buildAssetUrl
-      );
-      if (rewritten) {
+      const resolvedUrl = resolveLiteralModuleSpecifier(node.source.value, options.baseUrl);
+      if (resolvedUrl) {
         edits.push({
           start: node.source.start,
           end: node.source.end,
-          replacement: JSON.stringify(rewritten),
+          kind: 'url',
+          resolvedUrl,
         });
       }
       return;
@@ -203,16 +285,13 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
     // 2. Dynamic import(expr)
     if (node.type === 'ImportExpression' && isAstNode(node.source)) {
       if (node.source.type === 'Literal' && typeof node.source.value === 'string') {
-        const rewritten = rewriteLiteralModuleSpecifier(
-          node.source.value,
-          options.baseUrl,
-          options.buildAssetUrl
-        );
-        if (rewritten) {
+        const resolvedUrl = resolveLiteralModuleSpecifier(node.source.value, options.baseUrl);
+        if (resolvedUrl) {
           edits.push({
             start: node.source.start,
             end: node.source.end,
-            replacement: JSON.stringify(rewritten),
+            kind: 'url',
+            resolvedUrl,
           });
         }
       } else {
@@ -220,6 +299,7 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
         edits.push({
           start: node.source.start,
           end: node.source.end,
+          kind: 'raw',
           replacement: `(window.__horizonRewriteAssetUrl?window.__horizonRewriteAssetUrl(${inner}):(${inner}))`,
         });
       }
@@ -250,6 +330,7 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
         edits.push({
           start: node.start,
           end: node.end,
+          kind: 'raw',
           replacement: `(window.${helper.slice(7)}?${helper}(${argCode}):undefined)`,
         });
       }
@@ -274,18 +355,20 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
       edits.push({
         start: node.start,
         end: node.end,
+        kind: 'raw',
         replacement: `(window.__horizonNavAssign?window.__horizonNavAssign(${rhsCode}):(${rhsCode}))`,
       });
     }
   });
 
   if (edits.length === 0) {
+    setAstCache(cacheKey, { kind: 'unmodified' });
     return { code, modified: false };
   }
 
   // Deduplicate / skip overlapping edits (outermost wins)
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
-  const nonOverlapping: RangeEdit[] = [];
+  const nonOverlapping: CachedEdit[] = [];
   let lastEnd = -1;
   for (const edit of edits) {
     if (edit.start >= lastEnd) {
@@ -294,15 +377,10 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
     }
   }
 
-  // Apply in reverse order so earlier offsets stay exact
-  let output = code;
-  for (let i = nonOverlapping.length - 1; i >= 0; i--) {
-    const edit = nonOverlapping[i];
-    output = output.slice(0, edit.start) + edit.replacement + output.slice(edit.end);
-  }
+  setAstCache(cacheKey, { kind: 'edits', edits: nonOverlapping });
 
   return {
-    code: `${REWRITTEN_MARKER}${output}`,
+    code: applyCachedEdits(code, nonOverlapping, options.buildAssetUrl),
     modified: true,
   };
 }

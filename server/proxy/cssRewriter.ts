@@ -3,7 +3,8 @@ export type AssetProxyUrlBuilder = (resolvedUrl: string) => string;
 const ALLOWED_DATA_URI_PATTERN =
   /^data:(image\/(png|jpeg|jpg|gif|webp|avif|apng|bmp|tiff|svg\+xml|x-icon|vnd\.microsoft\.icon)|font\/(woff|woff2|ttf|otf|sfnt|collection)|application\/(font-woff2?|font-sfnt|x-font-woff|x-font-ttf|vnd\.ms-fontobject))[;,]/i;
 
-const ALREADY_PROXIED_PATH_PATTERN = /^\/(browser|proxy)\//i;
+const ALREADY_PROXIED_PATH_PATTERN =
+  /^\/(?:browser\/(?:page|asset|resolve|form|download|fetch|events|ws)|proxy(?:\/asset)?)(?:[?#]|$)/i;
 
 export function isAlreadyProxiedPath(raw: string): boolean {
   const trimmed = raw.trim();

@@ -82,6 +82,37 @@ export class ConcurrencyLimitError extends Error {
 const defaultDnsResolver: DnsResolver = (hostname: string) =>
   dns.promises.lookup(hostname, { all: true, verbatim: true });
 
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 500;
+
+interface DnsCacheEntry {
+  records: LookupAddress[];
+  target: DnsResolvedTarget;
+  expiresAt: number;
+}
+
+const dnsCache = new Map<string, DnsCacheEntry>();
+
+export function clearDnsCache(): void {
+  dnsCache.clear();
+}
+
+const keepAliveHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+  scheduling: 'lifo',
+});
+
+const keepAliveHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+  scheduling: 'lifo',
+});
+
 export async function resolveAndValidateDns(
   hostname: string,
   dnsResolver: DnsResolver = defaultDnsResolver
@@ -91,6 +122,26 @@ export async function resolveAndValidateDns(
   if (ipVersion === 4 || ipVersion === 6) {
     assertPublicIp(bare);
     return { address: bare, family: ipVersion };
+  }
+
+  const useCache = dnsResolver === defaultDnsResolver;
+  const cacheKey = bare.toLowerCase();
+  const now = Date.now();
+
+  if (useCache) {
+    const cached = dnsCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      for (const record of cached.records) {
+        assertPublicIp(record.address);
+      }
+      // LRU touch
+      dnsCache.delete(cacheKey);
+      dnsCache.set(cacheKey, cached);
+      return cached.target;
+    }
+    if (cached) {
+      dnsCache.delete(cacheKey);
+    }
   }
 
   let records: LookupAddress[];
@@ -112,10 +163,24 @@ export async function resolveAndValidateDns(
 
   // Prefer IPv4 when available for broader upstream compatibility
   const preferred = records.find((r) => r.family === 4) ?? records[0];
-  return {
+  const target: DnsResolvedTarget = {
     address: preferred.address,
     family: preferred.family === 6 ? 6 : 4,
   };
+
+  if (useCache) {
+    if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+      const oldest = dnsCache.keys().next().value;
+      if (oldest) dnsCache.delete(oldest);
+    }
+    dnsCache.set(cacheKey, {
+      records,
+      target,
+      expiresAt: now + DNS_CACHE_TTL_MS,
+    });
+  }
+
+  return target;
 }
 
 function createByteLimiter(maxBytes: number): Transform {
@@ -145,11 +210,18 @@ function createDecompressedStream(
 
   let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
   let cleaned = false;
+  let streamEnded = false;
+
+  output.once('end', () => {
+    streamEnded = true;
+  });
 
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    res.destroy();
+    if (!streamEnded) {
+      res.destroy();
+    }
     rawLimiter.destroy();
     if (decompressor) decompressor.destroy();
     decodedLimiter.destroy();
@@ -252,7 +324,8 @@ function buildSafeUpstreamHeaders(
   body: Buffer | undefined,
   cookieHeader: string | null,
   preserveEncoding: boolean,
-  isStreamingEvent: boolean
+  isStreamingEvent: boolean,
+  useKeepAlive: boolean
 ): Record<string, string> {
   const out: Record<string, string> = {
     Host: targetUrl.host,
@@ -261,7 +334,7 @@ function buildSafeUpstreamHeaders(
       ? 'text/event-stream'
       : 'text/html,application/xhtml+xml,application/xml;q=0.9,text/css,image/avif,image/webp,image/*,*/*;q=0.8',
     'Accept-Encoding': isStreamingEvent || preserveEncoding ? 'identity' : 'gzip, deflate, br',
-    Connection: 'close',
+    Connection: useKeepAlive ? 'keep-alive' : 'close',
   };
 
   if (customHeaders) {
@@ -295,7 +368,8 @@ function singlePinnedRequest(
   headers: Record<string, string>,
   body: Buffer | undefined,
   signal?: AbortSignal,
-  isStreamingEvent?: boolean
+  isStreamingEvent?: boolean,
+  useKeepAlive: boolean = true
 ): Promise<{ req: http.ClientRequest; res: http.IncomingMessage }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -337,6 +411,7 @@ function singlePinnedRequest(
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method,
       timeout: timeoutMs,
+      agent: useKeepAlive ? (isHttps ? keepAliveHttpsAgent : keepAliveHttpAgent) : false,
       lookup: pinnedLookup as unknown as net.LookupFunction,
       autoSelectFamily: false,
       headers,
@@ -424,6 +499,7 @@ async function executePinnedWithRedirects(
     const parsedUrl = validateTargetUrl(currentUrl, options.allowedPorts);
     const pinnedTarget = await resolveAndValidateDns(parsedUrl.hostname, options.dnsResolver);
 
+    const useKeepAlive = !options.dnsResolver && !options.isStreamingEvent;
     const cookieHeader = options.cookieJar ? options.cookieJar.getCookieHeader(parsedUrl) : null;
     const upstreamHeaders = buildSafeUpstreamHeaders(
       parsedUrl,
@@ -431,7 +507,8 @@ async function executePinnedWithRedirects(
       currentBody,
       cookieHeader,
       Boolean(options.preserveEncoding),
-      Boolean(options.isStreamingEvent)
+      Boolean(options.isStreamingEvent),
+      useKeepAlive
     );
 
     const { req, res } = await singlePinnedRequest(
@@ -442,7 +519,8 @@ async function executePinnedWithRedirects(
       upstreamHeaders,
       currentBody,
       options.signal,
-      options.isStreamingEvent
+      options.isStreamingEvent,
+      useKeepAlive
     );
     const statusCode = res.statusCode ?? 0;
 
@@ -526,7 +604,7 @@ export async function fetchWithSsrfGuard(
 
   let body: Buffer;
   if (method === 'HEAD' || NO_BODY_STATUSES.has(statusCode)) {
-    res.destroy();
+    res.resume();
     body = Buffer.alloc(0);
   } else {
     const contentLengthHeader = headers['content-length'];
@@ -568,7 +646,7 @@ export async function fetchStreamWithSsrfGuard(
   const contentType = headers['content-type'] || 'application/octet-stream';
 
   if (method === 'HEAD' || NO_BODY_STATUSES.has(statusCode)) {
-    res.destroy();
+    res.resume();
     const empty = new PassThrough();
     empty.end();
     return {
@@ -602,9 +680,16 @@ export async function fetchStreamWithSsrfGuard(
     Boolean(options.preserveEncoding)
   );
 
+  let streamEnded = false;
+  stream.once('end', () => {
+    streamEnded = true;
+  });
+
   const abort = () => {
     cleanup();
-    req.destroy();
+    if (!streamEnded) {
+      req.destroy();
+    }
   };
 
   if (options.signal) {

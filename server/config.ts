@@ -26,10 +26,10 @@ export interface AppConfig {
   allowedPorts: Set<number>;
   proxySecretKey: string | undefined;
   headlessEnabled: boolean;
-  headlessDefaultEngine: 'chromium' | 'firefox' | 'webkit';
+  headlessDefaultEngine: 'chromium' | 'obscura';
   headlessExecutablePath: string | undefined;
-  headlessFirefoxExecutablePath: string | undefined;
-  headlessWebkitExecutablePath: string | undefined;
+  obscuraExecutablePath: string | undefined;
+  obscuraStealth: boolean;
   headlessNoSandbox: boolean;
   headlessMaxSessions: number;
   headlessMaxTabsPerSession: number;
@@ -65,10 +65,8 @@ function parseAllowedPorts(raw: string | undefined): Set<number> {
   return ports.length > 0 ? new Set(ports) : new Set([80, 443]);
 }
 
-function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'firefox' | 'webkit' {
-  const lower = (raw || '').trim().toLowerCase();
-  if (lower === 'firefox' || lower === 'webkit') return lower;
-  return 'chromium';
+function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'obscura' {
+  return (raw || '').trim().toLowerCase() === 'obscura' ? 'obscura' : 'chromium';
 }
 
 export function loadConfig(): AppConfig {
@@ -101,8 +99,8 @@ export function loadConfig(): AppConfig {
     headlessEnabled: parseBoolean(process.env.HEADLESS_ENABLED, true),
     headlessDefaultEngine: parseHeadlessEngine(process.env.HEADLESS_DEFAULT_ENGINE),
     headlessExecutablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim() || undefined,
-    headlessFirefoxExecutablePath: process.env.PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH?.trim() || undefined,
-    headlessWebkitExecutablePath: process.env.PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH?.trim() || undefined,
+    obscuraExecutablePath: process.env.OBSCURA_BINARY_PATH?.trim() || undefined,
+    obscuraStealth: parseBoolean(process.env.OBSCURA_STEALTH, true),
     headlessNoSandbox: parseBoolean(process.env.HEADLESS_NO_SANDBOX, false),
     headlessMaxSessions: parsePositiveInt(process.env.HEADLESS_MAX_SESSIONS, 3),
     headlessMaxTabsPerSession: parsePositiveInt(process.env.HEADLESS_MAX_TABS_PER_SESSION, 4),
