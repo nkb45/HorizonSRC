@@ -22,7 +22,7 @@ HorizonSRC は、Node.js / Express / WebSocket（バックエンド）と React 
 ## クイックスタート
 
 ```bash
-git clone <リポジトリURL>
+git clone https://github.com/nkb45/HorizonSRC
 cd HorizonSRC
 
 # 依存関係のインストール（vite と esbuild の peer 依存関係整合のため --legacy-peer-deps を指定）
