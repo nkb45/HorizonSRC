@@ -1,4 +1,25 @@
 export type HeadlessEngineId = 'chromium' | 'obscura';
+export type HeadlessRenderMode = 'dom' | 'screenshot';
+
+export interface HeadlessEngineCapabilities {
+  screenshot: boolean;
+  domRendering: boolean;
+  shadowDomOpen: boolean;
+  shadowDomClosedDetect: boolean;
+  cdpDomSnapshot: boolean;
+  cdpScreencast: boolean;
+  jsExecution: boolean;
+  frameTree: boolean;
+  cookies: boolean;
+  resourceProxy: boolean;
+  notes: string[];
+}
+
+export interface HeadlessRenderModeStatus {
+  mode: HeadlessRenderMode;
+  available: boolean;
+  reason: string | null;
+}
 
 export interface HeadlessEngineInfo {
   id: HeadlessEngineId;
@@ -7,6 +28,47 @@ export interface HeadlessEngineInfo {
   running: boolean;
   streamingMode: 'cdp';
   unavailableReason: string | null;
+  capabilities?: HeadlessEngineCapabilities;
+  renderModes?: Record<HeadlessRenderMode, HeadlessRenderModeStatus>;
+}
+
+const ENGINE_STORAGE_KEY = 'horizon.headless.engine';
+const RENDER_MODE_STORAGE_KEY = 'horizon.headless.renderMode';
+
+export function loadSavedHeadlessEngine(): HeadlessEngineId {
+  try {
+    const val = window.localStorage.getItem(ENGINE_STORAGE_KEY);
+    if (val === 'obscura' || val === 'chromium') return val;
+  } catch {
+    // ignore storage errors
+  }
+  return 'chromium';
+}
+
+export function saveHeadlessEngine(engine: HeadlessEngineId): void {
+  try {
+    window.localStorage.setItem(ENGINE_STORAGE_KEY, engine);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadSavedHeadlessRenderMode(): HeadlessRenderMode {
+  try {
+    const val = window.localStorage.getItem(RENDER_MODE_STORAGE_KEY);
+    if (val === 'dom' || val === 'screenshot') return val;
+  } catch {
+    // ignore storage errors
+  }
+  return 'dom';
+}
+
+export function saveHeadlessRenderMode(mode: HeadlessRenderMode): void {
+  try {
+    window.localStorage.setItem(RENDER_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export interface HeadlessDiagnosticEntry {
@@ -21,7 +83,9 @@ export interface HeadlessDiagnosticEntry {
     | 'crash'
     | 'timeout'
     | 'memory'
-    | 'ws';
+    | 'ws'
+    | 'dom_sync'
+    | 'compat';
   message: string;
   originHost?: string;
   statusCode?: number;
@@ -69,11 +133,90 @@ export interface HeadlessSessionInfo {
   diagnostics: HeadlessDiagnosticEntry[];
 }
 
+export type SerializedDomNode =
+  | {
+      k: 'el';
+      id: number;
+      tag: string;
+      ns?: 'svg' | 'math';
+      attrs?: Record<string, string>;
+      children?: SerializedDomNode[];
+      shadow?: SerializedDomNode[];
+      val?: string;
+      chk?: boolean;
+      sel?: number;
+      st?: number;
+      sl?: number;
+      canvas?: { w: number; h: number };
+      iframe?: { src: string; host: string; crossOrigin: boolean; children?: SerializedDomNode[]; head?: SerializedDomNode[] };
+    }
+  | { k: 'tx'; id: number; v: string }
+  | { k: 'cm'; id: number; v: string };
+
+export interface DomMirrorStats {
+  nodeCount: number;
+  openShadowCount: number;
+  closedShadowCount: number;
+  iframeCount: number;
+  crossOriginIframeCount: number;
+  canvasCount: number;
+  videoCount: number;
+  initialMs?: number;
+  lastDeltaMs?: number;
+  deltaCount?: number;
+  bytesSent?: number;
+  truncated?: boolean;
+  omittedNodes?: number;
+  maxNodes?: number;
+}
+
+export interface DomMirrorSnapshot {
+  version: number;
+  url: string;
+  title: string;
+  baseUrl: string;
+  doctype: string;
+  htmlAttrs: Record<string, string>;
+  head: SerializedDomNode[];
+  body: SerializedDomNode | null;
+  scroll: { x: number; y: number };
+  viewport: { width: number; height: number };
+  activeNodeId: number | null;
+  stats: DomMirrorStats;
+}
+
+export type DomDeltaOp =
+  | { op: 'add'; parentId: number; inShadow?: boolean; beforeId: number | null; node: SerializedDomNode }
+  | { op: 'rm'; id: number }
+  | { op: 'attr'; id: number; name: string; value: string | null }
+  | { op: 'tx'; id: number; v: string }
+  | { op: 'prop'; id: number; val?: string; chk?: boolean; sel?: number; st?: number; sl?: number }
+  | { op: 'shadow'; id: number; children: SerializedDomNode[] }
+  | { op: 'scroll'; id: number | null; x: number; y: number }
+  | { op: 'focus'; id: number | null };
+
+export interface DomMirrorDelta {
+  version: number;
+  ops: DomDeltaOp[];
+  stats: DomMirrorStats;
+}
+
 export type HeadlessServerEvent =
   | { type: 'state'; tab: HeadlessTabSnapshot; cookieCount: number; blockHeavyMedia: boolean }
   | { type: 'frame'; data: string; width: number; height: number; ts: number }
+  | { type: 'dom_snapshot'; snapshot: DomMirrorSnapshot }
+  | { type: 'dom_delta'; delta: DomMirrorDelta }
   | { type: 'diagnostic'; entry: HeadlessDiagnosticEntry }
   | { type: 'error'; code: string; message: string };
+
+export class HeadlessApiError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'HeadlessApiError';
+    this.code = code;
+  }
+}
 
 async function readJson<T>(res: Response, fallbackMsg: string): Promise<T> {
   let payload: Record<string, unknown> = {};
@@ -87,7 +230,8 @@ async function readJson<T>(res: Response, fallbackMsg: string): Promise<T> {
       typeof payload.error === 'string' && payload.error.trim()
         ? payload.error
         : fallbackMsg;
-    throw new Error(errText);
+    const code = typeof payload.code === 'string' ? payload.code : undefined;
+    throw new HeadlessApiError(errText, code);
   }
   return payload as T;
 }
@@ -137,6 +281,58 @@ export async function destroyHeadlessSession(sessionId: string): Promise<void> {
   } catch {
     // ignore cleanup failures
   }
+}
+
+function generateCommandNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    throw new Error('Secure random generator unavailable.');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export type EncryptPayloadFn = (
+  plaintext: string
+) => Promise<{ sessionId: string; token: string } | null>;
+
+export async function stopHeadlessEngine(
+  encryptPayload: EncryptPayloadFn,
+  engine?: HeadlessEngineId
+): Promise<HeadlessStatusSnapshot | null> {
+  const payload = JSON.stringify({
+    action: 'stop_headless',
+    engine: engine ?? 'all',
+    ts: Date.now(),
+    nonce: generateCommandNonce(),
+  });
+  const encrypted = await encryptPayload(payload);
+  if (!encrypted) {
+    throw new HeadlessApiError(
+      'Encryption session is not ready yet. Please try again in a moment.',
+      'SESSION_NOT_READY'
+    );
+  }
+  const params = new URLSearchParams({
+    sid: encrypted.sessionId,
+    u: encrypted.token,
+  });
+  const res = await fetch(`/api/headless/engine/stop?${params.toString()}`, {
+    method: 'GET',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
+  });
+  const data = await readJson<{ status?: HeadlessStatusSnapshot }>(
+    res,
+    'Failed to stop Headless engine.'
+  );
+  return data.status ?? null;
 }
 
 export async function getHeadlessSessionInfo(
@@ -279,9 +475,16 @@ export function destroyHeadlessSessionBeacon(sessionId: string): void {
   }
 }
 
-export function buildHeadlessWsUrl(sessionId: string, htabId: string): string {
+export function buildHeadlessWsUrl(
+  sessionId: string,
+  htabId: string,
+  renderMode: HeadlessRenderMode = 'screenshot'
+): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams({ hsid: sessionId, htab: htabId });
+  if (renderMode === 'dom') {
+    params.set('mode', 'dom');
+  }
   return `${proto}//${window.location.host}/headless/ws?${params.toString()}`;
 }
 

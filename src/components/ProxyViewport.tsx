@@ -1,7 +1,8 @@
 import { AlertCircle, CornerDownLeft, Github, Lock, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
-import type { HeadlessTabSnapshot } from '../core/headlessClient';
+import type { HeadlessRenderMode, HeadlessTabSnapshot } from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
+import { HeadlessDomViewport } from './HeadlessDomViewport';
 import { HeadlessViewport } from './HeadlessViewport';
 import { HomeInfoDialog } from './HomeInfoDialog';
 
@@ -18,8 +19,12 @@ interface ProxyViewportProps {
   onDismissTabError?: (tabId: string) => void;
   onDismissSessionError?: () => void;
   headlessSessionId?: string | null;
+  headlessRenderMode?: HeadlessRenderMode;
+  headlessEngineLabel?: string;
   headlessBlockMedia?: boolean;
   headlessTabMap?: Record<string, string>;
+  headlessTabSessions?: Record<string, string>;
+  headlessTabEngines?: Record<string, string>;
   onHeadlessStateUpdate?: (
     unifiedTabId: string,
     tab: HeadlessTabSnapshot,
@@ -27,6 +32,7 @@ interface ProxyViewportProps {
     blockHeavyMedia: boolean
   ) => void;
   onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
+  onSwitchRenderMode?: (mode: HeadlessRenderMode) => void;
   onHeadlessError?: (unifiedTabId: string, message: string) => void;
 }
 
@@ -45,10 +51,15 @@ export function ProxyViewport({
   onDismissTabError,
   onDismissSessionError,
   headlessSessionId = null,
+  headlessRenderMode = 'dom',
+  headlessEngineLabel = 'Chromium',
   headlessBlockMedia = true,
   headlessTabMap = {},
+  headlessTabSessions = {},
+  headlessTabEngines = {},
   onHeadlessStateUpdate,
   onToggleHeadlessBlockMedia,
+  onSwitchRenderMode,
   onHeadlessError,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
@@ -221,11 +232,40 @@ export function ProxyViewport({
 
         if (tab.proxyMode === 'headless') {
           const htabId = headlessTabMap[tab.id];
-          if (!headlessSessionId || !htabId) return null;
+          const tabSessionId = headlessTabSessions[tab.id] ?? headlessSessionId;
+          if (!tabSessionId || !htabId) return null;
+          const tabEngine = headlessTabEngines[tab.id];
+          const label =
+            tabEngine === 'obscura'
+              ? 'Obscura'
+              : tabEngine === 'chromium'
+                ? 'Chromium'
+                : headlessEngineLabel;
+
+          if (headlessRenderMode === 'dom') {
+            return (
+              <HeadlessDomViewport
+                key={`hl-dom-${tab.id}-${htabId}`}
+                sessionId={tabSessionId}
+                htabId={htabId}
+                engineLabel={label}
+                isActive={isActive}
+                isLoading={tab.isLoading}
+                blockHeavyMedia={headlessBlockMedia}
+                onStateUpdate={(snap, cookieCount, nextBlock) =>
+                  onHeadlessStateUpdate?.(tab.id, snap, cookieCount, nextBlock)
+                }
+                onToggleBlockMedia={(enabled) => onToggleHeadlessBlockMedia?.(enabled)}
+                onSwitchRenderMode={onSwitchRenderMode}
+                onError={(msg) => onHeadlessError?.(tab.id, msg)}
+              />
+            );
+          }
+
           return (
             <HeadlessViewport
               key={`hl-${tab.id}-${htabId}`}
-              sessionId={headlessSessionId}
+              sessionId={tabSessionId}
               htabId={htabId}
               isActive={isActive}
               isLoading={tab.isLoading}

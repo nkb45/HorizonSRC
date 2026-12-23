@@ -19,11 +19,17 @@ import {
   destroyHeadlessSessionBeacon,
   getHeadlessStatus,
   type HeadlessEngineId,
+  type HeadlessRenderMode,
   type HeadlessStatusSnapshot,
   type HeadlessTabSnapshot,
+  loadSavedHeadlessEngine,
+  loadSavedHeadlessRenderMode,
   navigateHeadlessTab,
   performHeadlessAction,
+  saveHeadlessEngine,
+  saveHeadlessRenderMode,
   setHeadlessBlockMedia,
+  stopHeadlessEngine,
 } from './core/headlessClient';
 import type { ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
@@ -81,28 +87,38 @@ export default function App() {
     if (info) setVCookieCount(info.cookieCount);
   }, []);
 
-  // Independent Headless session (strictly 1 browser engine active at a time)
-  const [hSessionId, setHSessionId] = useState<string | null>(null);
-  const [hEngine, setHEngine] = useState<HeadlessEngineId>('chromium');
+  // Independent Headless sessions per engine (Chromium & Obscura can run concurrently)
+  const [hSessions, setHSessions] = useState<Partial<Record<HeadlessEngineId, string>>>({});
+  const [hEngine, setHEngine] = useState<HeadlessEngineId>(() => loadSavedHeadlessEngine());
+  const [hRenderMode, setHRenderMode] = useState<HeadlessRenderMode>(() => loadSavedHeadlessRenderMode());
   const [hCookieCount, setHCookieCount] = useState<number>(0);
   const [hBlockMedia, setHBlockMedia] = useState<boolean>(true);
   const [hStatus, setHStatus] = useState<HeadlessStatusSnapshot | null>(null);
   const [hInitializing, setHInitializing] = useState<boolean>(false);
   const [hError, setHError] = useState<string | null>(null);
   const [headlessTabMap, setHeadlessTabMap] = useState<Record<string, string>>({});
+  const [headlessTabSessions, setHeadlessTabSessions] = useState<Record<string, string>>({});
+  const [headlessTabEngines, setHeadlessTabEngines] = useState<Record<string, HeadlessEngineId>>({});
   const [headlessNavHistory, setHeadlessNavHistory] = useState<
     Record<string, { canGoBack: boolean; canGoForward: boolean }>
   >({});
 
-  const hSessionIdRef = useRef<string | null>(null);
-  hSessionIdRef.current = hSessionId;
-  const hEngineRef = useRef<HeadlessEngineId>('chromium');
+  const hSessionsRef = useRef<Partial<Record<HeadlessEngineId, string>>>({});
+  hSessionsRef.current = hSessions;
+  const hEngineRef = useRef<HeadlessEngineId>(hEngine);
   hEngineRef.current = hEngine;
   const headlessTabMapRef = useRef<Record<string, string>>({});
   headlessTabMapRef.current = headlessTabMap;
-  const hDestroyPromiseRef = useRef<Promise<void> | null>(null);
-  const hSessionGenRef = useRef<number>(0);
+  const headlessTabSessionsRef = useRef<Record<string, string>>({});
+  headlessTabSessionsRef.current = headlessTabSessions;
+  const headlessTabEnginesRef = useRef<Record<string, HeadlessEngineId>>({});
+  headlessTabEnginesRef.current = headlessTabEngines;
+  const hDestroyPromisesRef = useRef<Partial<Record<HeadlessEngineId, Promise<void>>>>({});
+  const hSessionGenRef = useRef<Record<HeadlessEngineId, number>>({ chromium: 0, obscura: 0 });
   const hLastErrorRef = useRef<string | null>(null);
+  const hStatusRef = useRef<HeadlessStatusSnapshot | null>(null);
+  hStatusRef.current = hStatus;
+  const hSessionId = hSessions[hEngine] ?? null;
 
   const refreshHeadlessStatus = useCallback(() => {
     void getHeadlessStatus().then((st) => {
@@ -115,12 +131,11 @@ export default function App() {
       if (status) {
         setHStatus(status);
         setHBlockMedia(status.blockHeavyMediaDefault);
-        const preferred =
-          status.engines.find((e) => e.id === status.defaultEngine && e.available) ??
-          status.engines.find((e) => e.available);
-        if (preferred) {
-          hEngineRef.current = preferred.id;
-          setHEngine(preferred.id);
+        // Never auto-select or auto-switch the user's chosen engine.
+        // If the saved engine is unavailable, keep it selected and surface the reason in UI.
+        const selected = status.engines.find((e) => e.id === hEngineRef.current);
+        if (selected && !selected.available && selected.unavailableReason) {
+          setHError(selected.unavailableReason);
         }
       }
     });
@@ -128,8 +143,8 @@ export default function App() {
 
   useEffect(() => {
     const onPageExit = () => {
-      if (hSessionIdRef.current) {
-        destroyHeadlessSessionBeacon(hSessionIdRef.current);
+      for (const sid of Object.values(hSessionsRef.current)) {
+        if (sid) destroyHeadlessSessionBeacon(sid);
       }
     };
     window.addEventListener('beforeunload', onPageExit);
@@ -141,112 +156,135 @@ export default function App() {
   }, []);
 
   const destroySessionTracked = useCallback(
-    async (sid: string) => {
+    async (engine: HeadlessEngineId, sid: string) => {
       const task = (async () => {
-        if (hDestroyPromiseRef.current) {
-          await hDestroyPromiseRef.current.catch(() => {});
+        const prev = hDestroyPromisesRef.current[engine];
+        if (prev) {
+          await prev.catch(() => {});
         }
         await destroyHeadlessSession(sid);
       })();
-      hDestroyPromiseRef.current = task;
+      hDestroyPromisesRef.current[engine] = task;
       try {
         await task;
       } finally {
-        if (hDestroyPromiseRef.current === task) {
-          hDestroyPromiseRef.current = null;
+        if (hDestroyPromisesRef.current[engine] === task) {
+          delete hDestroyPromisesRef.current[engine];
         }
       }
     },
     []
   );
 
+  const clearEngineSessionState = useCallback((engine: HeadlessEngineId) => {
+    const nextSessions = { ...hSessionsRef.current };
+    delete nextSessions[engine];
+    hSessionsRef.current = nextSessions;
+    setHSessions(nextSessions);
+    if (hEngineRef.current === engine) {
+      setHCookieCount(0);
+    }
+  }, []);
+
   const closeOrReleaseHeadlessTab = useCallback(
     (tabId: string) => {
-      const hsid = hSessionIdRef.current;
       const htabId = headlessTabMapRef.current[tabId];
+      const hsid = headlessTabSessionsRef.current[tabId];
+      const engine = headlessTabEnginesRef.current[tabId];
       if (!htabId) return;
 
       const nextMap = { ...headlessTabMapRef.current };
       delete nextMap[tabId];
       headlessTabMapRef.current = nextMap;
       setHeadlessTabMap(nextMap);
+
+      const nextTabSessions = { ...headlessTabSessionsRef.current };
+      delete nextTabSessions[tabId];
+      headlessTabSessionsRef.current = nextTabSessions;
+      setHeadlessTabSessions(nextTabSessions);
+
+      const nextTabEngines = { ...headlessTabEnginesRef.current };
+      delete nextTabEngines[tabId];
+      headlessTabEnginesRef.current = nextTabEngines;
+      setHeadlessTabEngines(nextTabEngines);
+
       setHeadlessNavHistory((prev) => {
         const next = { ...prev };
         delete next[tabId];
         return next;
       });
 
-      if (!hsid) return;
+      if (!hsid || !engine) return;
 
-      const remaining = Object.keys(nextMap).length;
-      if (remaining === 0) {
-        // Last headless tab closed — tear down the session & active engine immediately
-        hSessionGenRef.current += 1;
-        hSessionIdRef.current = null;
-        setHSessionId(null);
-        setHCookieCount(0);
-        void destroySessionTracked(hsid).finally(() => {
+      const remainingForEngine = Object.values(nextTabEngines).filter((e) => e === engine).length;
+      if (remainingForEngine === 0) {
+        // Last tab for this engine closed — tear down its session & browser immediately without disturbing the other engine
+        hSessionGenRef.current[engine] += 1;
+        if (hSessionsRef.current[engine] === hsid) {
+          clearEngineSessionState(engine);
+        }
+        void destroySessionTracked(engine, hsid).finally(() => {
           refreshHeadlessStatus();
         });
       } else {
         void closeHeadlessTab(hsid, htabId).then((res) => {
-          if (res.sessionDestroyed && hSessionIdRef.current === hsid) {
-            hSessionIdRef.current = null;
-            setHSessionId(null);
-            setHCookieCount(0);
+          if (res.sessionDestroyed && hSessionsRef.current[engine] === hsid) {
+            clearEngineSessionState(engine);
           }
           refreshHeadlessStatus();
         });
       }
     },
-    [destroySessionTracked, refreshHeadlessStatus]
+    [clearEngineSessionState, destroySessionTracked, refreshHeadlessStatus]
   );
 
   const ensureHeadlessSession = useCallback(
-    async (requestedEngine?: HeadlessEngineId, replaceActive = false) => {
+    async (requestedEngine?: HeadlessEngineId) => {
       const targetEngine = requestedEngine ?? hEngineRef.current;
-      if (hSessionIdRef.current && !replaceActive && hEngineRef.current === targetEngine) {
-        return hSessionIdRef.current;
+      const existing = hSessionsRef.current[targetEngine];
+      if (existing) {
+        return existing;
       }
-      const myGen = ++hSessionGenRef.current;
+      const myGen = ++hSessionGenRef.current[targetEngine];
       setHInitializing(true);
       setHError(null);
       hLastErrorRef.current = null;
       try {
-        if (hDestroyPromiseRef.current) {
-          await hDestroyPromiseRef.current.catch(() => {});
+        const pendingDestroy = hDestroyPromisesRef.current[targetEngine];
+        if (pendingDestroy) {
+          await pendingDestroy.catch(() => {});
         }
-        if (myGen !== hSessionGenRef.current) {
+        if (myGen !== hSessionGenRef.current[targetEngine]) {
           return null;
         }
         const created = await createHeadlessSession({
           engine: targetEngine,
-          replaceActive,
         });
-        if (myGen !== hSessionGenRef.current) {
-          void destroySessionTracked(created.sessionId).finally(() => {
+        if (myGen !== hSessionGenRef.current[targetEngine]) {
+          void destroySessionTracked(targetEngine, created.sessionId).finally(() => {
             refreshHeadlessStatus();
           });
           return null;
         }
-        hSessionIdRef.current = created.sessionId;
-        hEngineRef.current = created.engine;
-        setHSessionId(created.sessionId);
-        setHEngine(created.engine);
-        setHCookieCount(created.cookieCount);
-        setHBlockMedia(created.blockHeavyMedia);
+        const nextSessions = { ...hSessionsRef.current, [created.engine]: created.sessionId };
+        hSessionsRef.current = nextSessions;
+        setHSessions(nextSessions);
+        if (hEngineRef.current === created.engine) {
+          setHCookieCount(created.cookieCount);
+          setHBlockMedia(created.blockHeavyMedia);
+        }
         refreshHeadlessStatus();
         return created.sessionId;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Headless browser unavailable.';
         hLastErrorRef.current = message;
-        if (myGen === hSessionGenRef.current) {
+        if (myGen === hSessionGenRef.current[targetEngine]) {
           setHError(message);
         }
         refreshHeadlessStatus();
         return null;
       } finally {
-        if (myGen === hSessionGenRef.current) {
+        if (myGen === hSessionGenRef.current[targetEngine]) {
           setHInitializing(false);
         }
       }
@@ -255,13 +293,22 @@ export default function App() {
   );
 
   const ensureHeadlessTabFor = useCallback(
-    async (sid: string, unifiedTabId: string): Promise<string> => {
+    async (sid: string, engine: HeadlessEngineId, unifiedTabId: string): Promise<string> => {
       const existing = headlessTabMapRef.current[unifiedTabId];
-      if (existing) return existing;
+      const existingSid = headlessTabSessionsRef.current[unifiedTabId];
+      if (existing && existingSid === sid) return existing;
       const created = await createHeadlessTab(sid, `hl-${unifiedTabId.replace(/[^a-zA-Z0-9_-]/g, '')}`);
       const nextMap = { ...headlessTabMapRef.current, [unifiedTabId]: created.tabId };
       headlessTabMapRef.current = nextMap;
       setHeadlessTabMap(nextMap);
+
+      const nextTabSessions = { ...headlessTabSessionsRef.current, [unifiedTabId]: sid };
+      headlessTabSessionsRef.current = nextTabSessions;
+      setHeadlessTabSessions(nextTabSessions);
+
+      const nextTabEngines = { ...headlessTabEnginesRef.current, [unifiedTabId]: engine };
+      headlessTabEnginesRef.current = nextTabEngines;
+      setHeadlessTabEngines(nextTabEngines);
       return created.tabId;
     },
     []
@@ -276,6 +323,7 @@ export default function App() {
         pushHistory?: boolean;
         nextHistoryIndex?: number;
         cacheBuster?: number;
+        targetEngine?: HeadlessEngineId;
       } = {}
     ) => {
       const activeMode = options.targetMode ?? mode;
@@ -296,8 +344,9 @@ export default function App() {
       }
 
       if (activeMode === 'headless') {
+        const targetEngine = options.targetEngine ?? headlessTabEnginesRef.current[tabId] ?? hEngineRef.current;
         const attemptHeadlessNav = async (allowRetry: boolean): Promise<void> => {
-          const hsid = await ensureHeadlessSession();
+          const hsid = await ensureHeadlessSession(targetEngine);
           if (!hsid) {
             browser.applyExternalTabError(
               tabId,
@@ -307,12 +356,11 @@ export default function App() {
           }
           try {
             setHError(null);
-            const htabId = await ensureHeadlessTabFor(hsid, tabId);
-            // Mark tab immediately as active headless view while Chromium loads the page
+            const htabId = await ensureHeadlessTabFor(hsid, targetEngine, tabId);
             browser.applyExternalNavigation(
               tabId,
               validation.normalizedUrl,
-              `headless:${htabId}`,
+              `headless:${targetEngine}:${htabId}`,
               'headless',
               {
                 pushHistory: options.pushHistory,
@@ -334,12 +382,15 @@ export default function App() {
             const msg = err instanceof Error ? err.message : 'Headless navigation failed.';
             const isExpiredSession = /session expired|invalid/i.test(msg);
             if (allowRetry && isExpiredSession) {
-              hSessionIdRef.current = null;
-              setHSessionId(null);
+              clearEngineSessionState(targetEngine);
               const nextMap = { ...headlessTabMapRef.current };
               delete nextMap[tabId];
               headlessTabMapRef.current = nextMap;
               setHeadlessTabMap(nextMap);
+              const nextTabSessions = { ...headlessTabSessionsRef.current };
+              delete nextTabSessions[tabId];
+              headlessTabSessionsRef.current = nextTabSessions;
+              setHeadlessTabSessions(nextTabSessions);
               await attemptHeadlessNav(false);
               return;
             }
@@ -443,13 +494,18 @@ export default function App() {
 
   const activeTab = browser.activeTab;
 
-  // Keep global selector synced when switching across tabs that were loaded in different modes
+  // Keep global selector synced when switching across tabs that were loaded in different modes/engines
   const handleSelectTab = useCallback(
     (tabId: string) => {
       browser.selectTab(tabId);
       const target = browser.tabs.find((t) => t.id === tabId);
       if (target?.proxyMode) {
         setMode(target.proxyMode);
+      }
+      const tabEngine = headlessTabEnginesRef.current[tabId];
+      if (tabEngine) {
+        hEngineRef.current = tabEngine;
+        setHEngine(tabEngine);
       }
     },
     [browser]
@@ -462,7 +518,7 @@ export default function App() {
       if (nextMode === 'headless') {
         refreshHeadlessStatus();
       } else if (activeTab.proxyMode === 'headless' || headlessTabMapRef.current[activeTab.id]) {
-        // Release the active tab's headless page (and engine if it was the last one)
+        // Release the active tab's headless page (and its engine if it was the last tab for that engine)
         closeOrReleaseHeadlessTab(activeTab.id);
       }
       if (activeTab.currentUrl && activeTab.proxyMode !== nextMode) {
@@ -485,7 +541,7 @@ export default function App() {
 
   const runHeadlessHistoryAction = useCallback(
     async (tabId: string, action: 'back' | 'forward' | 'reload') => {
-      const hsid = hSessionIdRef.current;
+      const hsid = headlessTabSessionsRef.current[tabId] ?? hSessionsRef.current[hEngineRef.current];
       const htabId = headlessTabMapRef.current[tabId];
       if (!hsid || !htabId) return;
       browser.applyExternalTabState(tabId, { isLoading: true, error: null });
@@ -588,71 +644,118 @@ export default function App() {
     if (ok) setVCookieCount(0);
   }, [hSessionId, mode, vSessionId]);
 
+  const handleStopHeadlessEngine = useCallback(
+    async (targetEngine?: HeadlessEngineId) => {
+      const enginesToStop: HeadlessEngineId[] = targetEngine
+        ? [targetEngine]
+        : ['chromium', 'obscura'];
+      const stopSet = new Set(enginesToStop);
+
+      const nextMap = { ...headlessTabMapRef.current };
+      const nextTabSessions = { ...headlessTabSessionsRef.current };
+      const nextTabEngines = { ...headlessTabEnginesRef.current };
+      const tabsToReset: string[] = [];
+
+      for (const tabId of Object.keys(nextTabEngines)) {
+        if (stopSet.has(nextTabEngines[tabId])) {
+          delete nextMap[tabId];
+          delete nextTabSessions[tabId];
+          delete nextTabEngines[tabId];
+          tabsToReset.push(tabId);
+        }
+      }
+
+      headlessTabMapRef.current = nextMap;
+      setHeadlessTabMap(nextMap);
+      headlessTabSessionsRef.current = nextTabSessions;
+      setHeadlessTabSessions(nextTabSessions);
+      headlessTabEnginesRef.current = nextTabEngines;
+      setHeadlessTabEngines(nextTabEngines);
+      if (tabsToReset.length > 0) {
+        setHeadlessNavHistory((prev) => {
+          const next = { ...prev };
+          for (const id of tabsToReset) delete next[id];
+          return next;
+        });
+      }
+
+      for (const eng of enginesToStop) {
+        hSessionGenRef.current[eng] += 1;
+        clearEngineSessionState(eng);
+      }
+
+      for (const tabId of tabsToReset) {
+        browser.resetTabHome(tabId);
+      }
+
+      setHError(null);
+      setHInitializing(true);
+      try {
+        const status = await stopHeadlessEngine(browser.encryptPayload, targetEngine);
+        if (status) setHStatus(status);
+      } catch (err) {
+        setHError(err instanceof Error ? err.message : 'Failed to stop Headless engine.');
+      } finally {
+        setHInitializing(false);
+        refreshHeadlessStatus();
+      }
+    },
+    [browser, clearEngineSessionState, refreshHeadlessStatus]
+  );
+
   const handleHeadlessEngineChange = useCallback(
     async (nextEngine: HeadlessEngineId) => {
-      if (nextEngine === hEngineRef.current) return;
-      const prevSid = hSessionIdRef.current;
+      if (nextEngine === hEngineRef.current && headlessTabEnginesRef.current[activeTab.id] === nextEngine) {
+        return;
+      }
+
+      hEngineRef.current = nextEngine;
+      setHEngine(nextEngine);
+      saveHeadlessEngine(nextEngine);
+      setHError(null);
+
+      // Reopen only the active tab on the selected engine; leave other tabs/engines running freely
       const reopenUrl =
         activeTab.proxyMode === 'headless' && activeTab.currentUrl
           ? activeTab.currentUrl
           : null;
-      const staleHeadlessTabs = browser.tabs.filter(
-        (t) => t.proxyMode === 'headless' && (t.id !== activeTab.id || !reopenUrl)
-      );
-
-      // Clear local tab mappings and close the previous engine strictly before launching the next one
-      hSessionGenRef.current += 1;
-      setHError(null);
-      setHInitializing(Boolean(prevSid || reopenUrl));
-      setHeadlessTabMap({});
-      setHeadlessNavHistory({});
-      headlessTabMapRef.current = {};
-      hSessionIdRef.current = null;
-      setHSessionId(null);
-      setHCookieCount(0);
-      hEngineRef.current = nextEngine;
-      setHEngine(nextEngine);
-
-      for (const staleTab of staleHeadlessTabs) {
-        browser.resetTabHome(staleTab.id);
+      if (!reopenUrl) {
+        refreshHeadlessStatus();
+        return;
       }
 
-      if (prevSid) {
-        await destroySessionTracked(prevSid);
+      const prevEngine = headlessTabEnginesRef.current[activeTab.id];
+      if (prevEngine && prevEngine !== nextEngine) {
+        closeOrReleaseHeadlessTab(activeTab.id);
       }
-      refreshHeadlessStatus();
 
-      if (reopenUrl) {
-        const nextSid = await ensureHeadlessSession(nextEngine, true);
-        if (!nextSid) return;
-        try {
-          const htabId = await ensureHeadlessTabFor(nextSid, activeTab.id);
-          browser.applyExternalNavigation(
-            activeTab.id,
-            reopenUrl,
-            `headless:${htabId}`,
-            'headless',
-            { pushHistory: false }
-          );
-          const snap = await navigateHeadlessTab(nextSid, htabId, reopenUrl);
-          setHeadlessNavHistory((prev) => ({
-            ...prev,
-            [activeTab.id]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
-          }));
-          browser.applyExternalTabState(activeTab.id, {
-            title: snap.title || snap.url,
-            displayUrl: snap.url || reopenUrl,
-            isLoading: snap.isLoading,
-            error: snap.error,
-          });
-        } catch (err) {
-          browser.applyExternalTabError(
-            activeTab.id,
-            err instanceof Error ? err.message : 'Failed to reopen page on new engine.'
-          );
-        }
-      } else {
-        setHInitializing(false);
+      const nextSid = await ensureHeadlessSession(nextEngine);
+      if (!nextSid) return;
+      try {
+        const htabId = await ensureHeadlessTabFor(nextSid, nextEngine, activeTab.id);
+        browser.applyExternalNavigation(
+          activeTab.id,
+          reopenUrl,
+          `headless:${nextEngine}:${htabId}`,
+          'headless',
+          { pushHistory: false }
+        );
+        const snap = await navigateHeadlessTab(nextSid, htabId, reopenUrl);
+        setHeadlessNavHistory((prev) => ({
+          ...prev,
+          [activeTab.id]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
+        }));
+        browser.applyExternalTabState(activeTab.id, {
+          title: snap.title || snap.url,
+          displayUrl: snap.url || reopenUrl,
+          isLoading: snap.isLoading,
+          error: snap.error,
+        });
+      } catch (err) {
+        browser.applyExternalTabError(
+          activeTab.id,
+          err instanceof Error ? err.message : 'Failed to open page on selected engine.'
+        );
       }
     },
     [
@@ -660,19 +763,19 @@ export default function App() {
       activeTab.id,
       activeTab.proxyMode,
       browser,
-      destroySessionTracked,
+      closeOrReleaseHeadlessTab,
       ensureHeadlessSession,
       ensureHeadlessTabFor,
       refreshHeadlessStatus,
     ]
   );
 
-
   const handleToggleHeadlessBlockMedia = useCallback(async (enabled: boolean) => {
     setHBlockMedia(enabled);
-    if (!hSessionIdRef.current) return;
+    const sid = hSessionsRef.current[hEngineRef.current];
+    if (!sid) return;
     try {
-      const next = await setHeadlessBlockMedia(hSessionIdRef.current, enabled);
+      const next = await setHeadlessBlockMedia(sid, enabled);
       setHBlockMedia(next);
     } catch (err) {
       setHError(err instanceof Error ? err.message : 'Failed to update media setting.');
@@ -934,6 +1037,13 @@ export default function App() {
           headlessStatus={hStatus}
           headlessEngine={hEngine}
           onHeadlessEngineChange={(next) => void handleHeadlessEngineChange(next)}
+          headlessRenderMode={hRenderMode}
+          onHeadlessRenderModeChange={(nextMode) => {
+            setHRenderMode(nextMode);
+            saveHeadlessRenderMode(nextMode);
+          }}
+          onStopHeadlessEngine={(engine) => void handleStopHeadlessEngine(engine)}
+          onSettingsOpen={refreshHeadlessStatus}
           headlessBlockMedia={hBlockMedia}
           onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
           wallpapers={HOME_WALLPAPERS}
@@ -955,10 +1065,18 @@ export default function App() {
             onDismissTabError={(tabId) => browser.clearTabError(tabId)}
             onDismissSessionError={handleDismissSessionError}
             headlessSessionId={hSessionId}
+            headlessRenderMode={hRenderMode}
+            headlessEngineLabel={hEngine === 'obscura' ? 'Obscura' : 'Chromium'}
             headlessBlockMedia={hBlockMedia}
             headlessTabMap={headlessTabMap}
+            headlessTabSessions={headlessTabSessions}
+            headlessTabEngines={headlessTabEngines}
             onHeadlessStateUpdate={handleHeadlessStateUpdate}
             onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
+            onSwitchRenderMode={(nextMode) => {
+              setHRenderMode(nextMode);
+              saveHeadlessRenderMode(nextMode);
+            }}
             onHeadlessError={handleHeadlessError}
           />
         </div>

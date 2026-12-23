@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { after, before, describe, it } from 'node:test';
+import { encryptUrl } from '../crypto/aesGcm.ts';
+import { keyExchangeManager } from '../crypto/keyExchange.ts';
 import {
   sanitizeDiagnosticText,
   validateChromiumRequestUrl,
@@ -127,6 +130,109 @@ describe('headlessRoutes & /api/health', () => {
       assert.equal(badEngineRes.status, 400);
     }
   });
+
+  it('requires AES-256-GCM encrypted GET for /api/headless/engine/stop and prevents replay', async () => {
+    // Old POST endpoint must be removed
+    const postRes = await fetch(`${baseUrl}/api/headless/engine/stop`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(postRes.status, 404);
+
+    // Missing params
+    const missingRes = await fetch(`${baseUrl}/api/headless/engine/stop`, {
+      headers: { Origin: baseUrl },
+    });
+    assert.equal(missingRes.status, 400);
+
+    // Invalid session
+    const badSidRes = await fetch(
+      `${baseUrl}/api/headless/engine/stop?sid=unknown-sid&u=invalid`,
+      { headers: { Origin: baseUrl } }
+    );
+    assert.equal(badSidRes.status, 401);
+
+    // Establish real ECDH crypto session
+    const init = keyExchangeManager.createServerHandshake();
+    const clientEcdh = crypto.createECDH('prime256v1');
+    clientEcdh.generateKeys();
+    const completed = keyExchangeManager.completeHandshake(
+      init.keyId,
+      clientEcdh.getPublicKey(undefined, 'uncompressed').toString('base64url')
+    );
+    const cryptoSession = keyExchangeManager.getSession(completed.sessionId);
+    assert.ok(cryptoSession);
+
+    try {
+      const buildUrl = (payload: Record<string, unknown>) => {
+        const token = encryptUrl(
+          cryptoSession.aesKey,
+          JSON.stringify(payload),
+          completed.sessionId
+        );
+        return `${baseUrl}/api/headless/engine/stop?sid=${encodeURIComponent(
+          completed.sessionId
+        )}&u=${encodeURIComponent(token)}`;
+      };
+
+      // Tampered ciphertext rejected
+      const tamperedRes = await fetch(
+        `${baseUrl}/api/headless/engine/stop?sid=${encodeURIComponent(
+          completed.sessionId
+        )}&u=AAAAAAAAAAAAAAAAAAAA`,
+        { headers: { Origin: baseUrl } }
+      );
+      assert.equal(tamperedRes.status, 400);
+
+      // Expired timestamp rejected
+      const expiredRes = await fetch(
+        buildUrl({
+          action: 'stop_headless',
+          engine: 'all',
+          ts: Date.now() - 120_000,
+          nonce: crypto.randomBytes(16).toString('base64url'),
+        }),
+        { headers: { Origin: baseUrl } }
+      );
+      assert.equal(expiredRes.status, 400);
+      assert.equal(((await expiredRes.json()) as { code?: string }).code, 'PAYLOAD_EXPIRED');
+
+      // Invalid engine inside encrypted payload rejected
+      const badEngineRes = await fetch(
+        buildUrl({
+          action: 'stop_headless',
+          engine: 'firefox',
+          ts: Date.now(),
+          nonce: crypto.randomBytes(16).toString('base64url'),
+        }),
+        { headers: { Origin: baseUrl } }
+      );
+      assert.equal(badEngineRes.status, 400);
+      assert.equal(((await badEngineRes.json()) as { code?: string }).code, 'INVALID_ENGINE');
+
+      // Valid encrypted GET succeeds and returns no-referrer header
+      const validUrl = buildUrl({
+        action: 'stop_headless',
+        engine: 'all',
+        ts: Date.now(),
+        nonce: crypto.randomBytes(16).toString('base64url'),
+      });
+      const okRes = await fetch(validUrl, { headers: { Origin: baseUrl } });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get('referrer-policy'), 'no-referrer');
+      const okBody = (await okRes.json()) as { ok?: boolean; status?: { browserRunning?: boolean } };
+      assert.equal(okBody.ok, true);
+      assert.equal(okBody.status?.browserRunning, false);
+
+      // Replaying the exact same encrypted token is rejected
+      const replayRes = await fetch(validUrl, { headers: { Origin: baseUrl } });
+      assert.equal(replayRes.status, 409);
+      assert.equal(((await replayRes.json()) as { code?: string }).code, 'REPLAY_DETECTED');
+    } finally {
+      keyExchangeManager.revokeSession(completed.sessionId);
+    }
+  });
 });
 
 describe('headlessManager real Chromium integration', () => {
@@ -160,15 +266,6 @@ describe('headlessManager real Chromium integration', () => {
         (err: unknown) => err instanceof HeadlessError && err.code === 'INVALID_ENGINE'
       );
       assert.equal(headlessManager.getStatus().activeEngine, 'chromium');
-
-      // Launching obscura without replaceActive while chromium is active must throw ENGINE_CONFLICT
-      const obsInfo = headlessManager.getStatus().engines.find((e) => e.id === 'obscura');
-      if (obsInfo?.available) {
-        await assert.rejects(
-          () => headlessManager.createSession({ engine: 'obscura', replaceActive: false }),
-          (err: unknown) => err instanceof HeadlessError && err.code === 'ENGINE_CONFLICT'
-        );
-      }
 
       // Access internal pages solely inside test harness to verify real JS, click, typing, scroll, and cookie isolation
       const handle1 = headlessManager.getTab(s1.sessionId, t1.tabId);
@@ -251,23 +348,64 @@ describe('headlessManager real Chromium integration', () => {
     assert.equal(afterStatus.activeEngine, null);
   });
 
-  it('launches Obscura engine, enforces 1-active-engine lock, executes JS/DOM/screenshot, and cleans up', async (t) => {
+  it('closes session and engine when last tab closes, and stopActiveEngine cleans up cleanly', async (t) => {
+    if (!status.available) {
+      t.skip(status.unavailableReason || 'Chromium binary not installed');
+      return;
+    }
+
+    const s1 = await headlessManager.createSession({ engine: 'chromium' });
+    try {
+      const t1 = await headlessManager.createTab(s1.sessionId);
+      const t2 = await headlessManager.createTab(s1.sessionId);
+
+      const firstClose = await headlessManager.closeTab(s1.sessionId, t1.tabId);
+      assert.equal(firstClose, true);
+      assert.equal(headlessManager.getStatus().activeSessions, 1);
+      assert.equal(headlessManager.getStatus().browserRunning, true);
+
+      const secondClose = await headlessManager.closeTab(s1.sessionId, t2.tabId);
+      assert.equal(secondClose, true);
+      assert.equal(headlessManager.getStatus().activeSessions, 0);
+      assert.equal(headlessManager.getStatus().browserRunning, false);
+      assert.equal(headlessManager.getStatus().activeEngine, null);
+    } finally {
+      await headlessManager.destroySession(s1.sessionId);
+    }
+
+    // stopActiveEngine('chromium') must also tear down cleanly
+    const s2 = await headlessManager.createSession({ engine: 'chromium' });
+    try {
+      await headlessManager.createTab(s2.sessionId);
+      assert.equal(headlessManager.getStatus().browserRunning, true);
+
+      await headlessManager.stopActiveEngine('chromium');
+      const afterStop = headlessManager.getStatus();
+      assert.equal(afterStop.activeSessions, 0);
+      assert.equal(afterStop.activeTabs, 0);
+      assert.equal(afterStop.browserRunning, false);
+      assert.equal(afterStop.activeEngine, null);
+    } finally {
+      await headlessManager.stopActiveEngine('chromium');
+    }
+  });
+
+  it('launches Obscura engine alongside Chromium concurrently, executes JS/DOM/screenshot, and cleans up independently', async (t) => {
     const obsInfo = headlessManager.getStatus().engines.find((e) => e.id === 'obscura');
     if (!obsInfo?.available) {
       t.skip(obsInfo?.unavailableReason || 'Obscura binary not installed');
       return;
     }
 
-    const obsSession = await headlessManager.createSession({ engine: 'obscura', replaceActive: true });
+    const obsSession = await headlessManager.createSession({ engine: 'obscura' });
+    const chrSession = await headlessManager.createSession({ engine: 'chromium' });
     try {
       assert.equal(obsSession.engine, 'obscura');
-      assert.equal(headlessManager.getStatus().activeEngine, 'obscura');
+      assert.equal(chrSession.engine, 'chromium');
 
-      // Launching chromium without replaceActive must fail cleanly with ENGINE_CONFLICT
-      await assert.rejects(
-        () => headlessManager.createSession({ engine: 'chromium', replaceActive: false }),
-        (err: unknown) => err instanceof HeadlessError && err.code === 'ENGINE_CONFLICT'
-      );
+      const bothRunning = headlessManager.getStatus();
+      assert.equal(bothRunning.engines.find((e) => e.id === 'obscura')?.running, true);
+      assert.equal(bothRunning.engines.find((e) => e.id === 'chromium')?.running, true);
 
       const tab = await headlessManager.createTab(obsSession.sessionId);
       await assert.rejects(
@@ -294,8 +432,15 @@ describe('headlessManager real Chromium integration', () => {
       assert.ok(shot.byteLength > 500, 'Expected non-empty JPEG screenshot from Obscura');
       assert.equal(shot[0], 0xff);
       assert.equal(shot[1], 0xd8);
+
+      // Stopping Obscura must leave Chromium running
+      await headlessManager.stopActiveEngine('obscura');
+      const afterObsStop = headlessManager.getStatus();
+      assert.equal(afterObsStop.engines.find((e) => e.id === 'obscura')?.running, false);
+      assert.equal(afterObsStop.engines.find((e) => e.id === 'chromium')?.running, true);
     } finally {
       await headlessManager.destroySession(obsSession.sessionId);
+      await headlessManager.destroySession(chrSession.sessionId);
     }
 
     const afterStatus = headlessManager.getStatus();

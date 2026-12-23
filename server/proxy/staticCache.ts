@@ -4,6 +4,7 @@ export interface CachedStaticAsset {
   statusCode: number;
   contentType: string;
   body: Buffer;
+  contentHash?: string;
   finalUrl?: string;
   etag?: string;
   lastModified?: string;

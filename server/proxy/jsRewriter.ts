@@ -9,6 +9,7 @@ export interface JsRewriteOptions {
   buildAssetUrl: (resolvedUrl: string) => string;
   maxBytes?: number;
   mode?: JsRewriteMode;
+  cacheKey?: string;
 }
 
 export interface JsRewriteResult {
@@ -117,7 +118,11 @@ function walkAst(node: AstNode, visitor: (n: AstNode) => void): void {
   }
 }
 
-function parseJsSafely(code: string, mode: JsRewriteMode): { ast: AstNode; sourceType: 'module' | 'script' } {
+function parseJsSafely(
+  code: string,
+  mode: JsRewriteMode,
+  hasModuleSyntax: boolean
+): { ast: AstNode; sourceType: 'module' | 'script' } {
   const tryParse = (sourceType: 'module' | 'script') =>
     acorn.parse(code, {
       ecmaVersion: 'latest',
@@ -129,7 +134,7 @@ function parseJsSafely(code: string, mode: JsRewriteMode): { ast: AstNode; sourc
   if (mode === 'module') {
     return { ast: tryParse('module'), sourceType: 'module' };
   }
-  if (mode === 'script') {
+  if (mode === 'script' || (mode === 'auto' && !hasModuleSyntax)) {
     return { ast: tryParse('script'), sourceType: 'script' };
   }
   try {
@@ -184,14 +189,21 @@ function applyCachedEdits(
     return JSON.stringify(rewritten);
   };
 
-  let output = code;
-  for (let i = edits.length - 1; i >= 0; i--) {
+  // Single-pass assembly avoids O(N * edits) repeated string copying on large bundles
+  const parts: string[] = [REWRITTEN_MARKER];
+  let cursor = 0;
+  for (let i = 0; i < edits.length; i++) {
     const edit = edits[i];
-    const replacement =
-      edit.kind === 'url' ? resolveMemoized(edit.resolvedUrl) : edit.replacement;
-    output = output.slice(0, edit.start) + replacement + output.slice(edit.end);
+    if (edit.start > cursor) {
+      parts.push(code.slice(cursor, edit.start));
+    }
+    parts.push(edit.kind === 'url' ? resolveMemoized(edit.resolvedUrl) : edit.replacement);
+    cursor = edit.end;
   }
-  return `${REWRITTEN_MARKER}${output}`;
+  if (cursor < code.length) {
+    parts.push(code.slice(cursor));
+  }
+  return parts.join('');
 }
 
 /**
@@ -215,7 +227,7 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
   }
 
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-  if (Buffer.byteLength(code, 'utf8') > maxBytes) {
+  if (code.length * 3 > maxBytes && Buffer.byteLength(code, 'utf8') > maxBytes) {
     return { code, modified: false };
   }
 
@@ -228,7 +240,9 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
   }
 
   const mode = options.mode ?? 'auto';
-  const cacheKey = getAstCacheKey(code, options.baseUrl, mode);
+  const cacheKey = options.cacheKey
+    ? `${mode}\0${options.baseUrl}\0${options.cacheKey}`
+    : getAstCacheKey(code, options.baseUrl, mode);
   const cached = astPlanCache.get(cacheKey);
   if (cached) {
     astPlanCache.delete(cacheKey);
@@ -247,7 +261,7 @@ export function rewriteJavaScriptAst(code: string, options: JsRewriteOptions): J
 
   let parsed: { ast: AstNode; sourceType: 'module' | 'script' };
   try {
-    parsed = parseJsSafely(code, mode);
+    parsed = parseJsSafely(code, mode, hasModuleSyntax);
   } catch (err) {
     const parseError = err instanceof Error ? err.message : 'JS parse failed';
     setAstCache(cacheKey, { kind: 'error', parseError });

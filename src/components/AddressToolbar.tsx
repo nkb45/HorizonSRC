@@ -7,7 +7,11 @@ import {
   RotateCw,
 } from 'lucide-react';
 import type { FormEvent } from 'react';
-import type { HeadlessEngineId, HeadlessStatusSnapshot } from '../core/headlessClient';
+import type {
+  HeadlessEngineId,
+  HeadlessRenderMode,
+  HeadlessStatusSnapshot,
+} from '../core/headlessClient';
 import type { ProxyMode, SessionState } from '../core/types';
 import type { HomeWallpaper } from '../core/wallpapers';
 import { SettingsPopover } from './SettingsPopover';
@@ -36,6 +40,10 @@ interface AddressToolbarProps {
   headlessStatus?: HeadlessStatusSnapshot | null;
   headlessEngine?: HeadlessEngineId;
   onHeadlessEngineChange?: (engine: HeadlessEngineId) => void;
+  headlessRenderMode?: HeadlessRenderMode;
+  onHeadlessRenderModeChange?: (mode: HeadlessRenderMode) => void;
+  onStopHeadlessEngine?: (engine?: HeadlessEngineId) => void;
+  onSettingsOpen?: () => void;
   headlessBlockMedia?: boolean;
   onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
   wallpapers?: HomeWallpaper[];
@@ -70,6 +78,10 @@ export function AddressToolbar({
   headlessStatus,
   headlessEngine = 'chromium',
   onHeadlessEngineChange,
+  headlessRenderMode = 'dom',
+  onHeadlessRenderModeChange,
+  onStopHeadlessEngine,
+  onSettingsOpen,
   headlessBlockMedia,
   onToggleHeadlessBlockMedia,
   wallpapers,
@@ -217,6 +229,10 @@ export function AddressToolbar({
         headlessStatus={headlessStatus}
         headlessEngine={headlessEngine}
         onHeadlessEngineChange={onHeadlessEngineChange}
+        headlessRenderMode={headlessRenderMode}
+        onHeadlessRenderModeChange={onHeadlessRenderModeChange}
+        onStopHeadlessEngine={onStopHeadlessEngine}
+        onSettingsOpen={onSettingsOpen}
         headlessBlockMedia={headlessBlockMedia}
         onToggleHeadlessBlockMedia={onToggleHeadlessBlockMedia}
         wallpapers={wallpapers}

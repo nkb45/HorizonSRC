@@ -1171,7 +1171,9 @@ function buildRuntimeShimScript(cfg: {
     }
 
     if (typeof MutationObserver === 'function' && document.documentElement) {
+      var TARGET_ATTR_SELECTOR = 'style,[src],[href],[srcset],[data-src],[data-srcset],[poster],[data],[formaction],[style]';
       var observer = new MutationObserver(function(mutations){
+        var scannedRoots = [];
         for (var i = 0; i < mutations.length; i++) {
           var m = mutations[i];
           if (m.type === 'childList' && m.addedNodes) {
@@ -1184,9 +1186,15 @@ function buildRuntimeShimScript(cfg: {
                 continue;
               }
               if (n.nodeType !== 1) continue;
+              var alreadyCovered = false;
+              for (var s = 0; s < scannedRoots.length; s++) {
+                if (scannedRoots[s].contains(n)) { alreadyCovered = true; break; }
+              }
+              if (alreadyCovered) continue;
               sanitizeAndRewriteElement(n);
               if (n.firstElementChild && n.querySelectorAll) {
-                var desc = n.querySelectorAll('style,[src],[href],[srcset],[data-src],[data-srcset],[poster],[data],[formaction],[style]');
+                scannedRoots.push(n);
+                var desc = n.querySelectorAll(TARGET_ATTR_SELECTOR);
                 for (var k = 0; k < desc.length; k++) sanitizeAndRewriteElement(desc[k]);
               }
             }
@@ -1250,8 +1258,10 @@ function buildRuntimeShimScript(cfg: {
         var orig = window.history[name];
         if (typeof orig !== 'function') return;
         window.history[name] = function(state, title, url) {
+          var prevUrl = CFG.baseUrl;
+          var nextAbs = null;
           if (typeof url === 'string' && url) {
-            var nextAbs = resolveUpstream(url);
+            nextAbs = resolveUpstream(url);
             if (nextAbs) {
               CFG.baseUrl = nextAbs;
               postParent({
@@ -1261,11 +1271,55 @@ function buildRuntimeShimScript(cfg: {
               });
             }
           }
-          try { return orig.call(window.history, state, title, undefined); } catch (_e) {}
+          var ret;
+          try { ret = orig.call(window.history, state, title, undefined); } catch (_e) {}
+          if (nextAbs && prevUrl) {
+            try {
+              var prevHash = new URL(prevUrl).hash;
+              var nextHash = new URL(nextAbs).hash;
+              if (prevHash !== nextHash && typeof window.dispatchEvent === 'function') {
+                var evt = typeof HashChangeEvent === 'function'
+                  ? new HashChangeEvent('hashchange', { oldURL: prevUrl, newURL: nextAbs })
+                  : new Event('hashchange');
+                window.dispatchEvent(evt);
+              }
+            } catch (_eh) {}
+          }
+          return ret;
         };
       };
       wrapHistory('pushState');
       wrapHistory('replaceState');
+    }
+
+    // 12. Route navigator.sendBeacon through /browser/fetch (keepalive) so SPAs don't leak direct requests
+    if (origFetch && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      navigator.sendBeacon = function(rawUrl, data) {
+        try {
+          var target = resolveUpstream(String(rawUrl || ''));
+          if (!target || !PROXY_FETCH_URL) return false;
+          var headers = {
+            'X-Horizon-Session': CFG.sessionId,
+            'X-Horizon-Url': target,
+            'X-Horizon-Method': 'POST'
+          };
+          if (typeof data === 'string') {
+            headers['Content-Type'] = 'text/plain;charset=UTF-8';
+          } else if (data && typeof data === 'object' && typeof data.type === 'string' && data.type) {
+            headers['Content-Type'] = data.type;
+          }
+          origFetch(PROXY_FETCH_URL, {
+            method: 'POST',
+            headers: headers,
+            body: data || undefined,
+            keepalive: true,
+            credentials: 'same-origin'
+          }).catch(function(){});
+          return true;
+        } catch (_eb) {
+          return false;
+        }
+      };
     }
   } catch (_err) {}
 })();</script>`;

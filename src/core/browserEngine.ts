@@ -803,6 +803,19 @@ export function useHorizonBrowser() {
     dispatch({ type: 'RESET_TAB_HOME', id: tabId });
   }, []);
 
+  const encryptPayload = useCallback(
+    async (plaintext: string): Promise<{ sessionId: string; token: string } | null> => {
+      const curSession = sessionRef.current;
+      const aesKey = aesKeyRef.current;
+      if (curSession.status !== 'ready' || !curSession.sessionId || !aesKey) {
+        return null;
+      }
+      const token = await encryptUrlWithAesGcm(aesKey, plaintext, curSession.sessionId);
+      return { sessionId: curSession.sessionId, token };
+    },
+    []
+  );
+
   return {
     tabs: tabsState.tabs,
     activeTab,
@@ -816,6 +829,7 @@ export function useHorizonBrowser() {
     registerTabIframe,
     isSourceForTab,
     triggerKeyExchange,
+    encryptPayload,
     navigateTab,
     applyExternalNavigation,
     applyExternalPageLoaded,

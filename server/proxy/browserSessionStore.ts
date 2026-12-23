@@ -5,11 +5,13 @@ import { SessionCookieJar } from './cookieJar.ts';
 
 const MASTER_HKDF_INFO = Buffer.from('HorizonBrowser-AES256GCM-v1', 'utf8');
 const MAX_BROWSER_SESSIONS = 5000;
+const MAX_URL_TOKEN_CACHE_ENTRIES = 1000;
 
 export interface BrowserSession {
   sessionId: string;
   aesKey: Buffer;
   cookieJar: SessionCookieJar;
+  urlTokenCache: Map<string, string>;
   createdAt: number;
   expiresAt: number;
 }
@@ -64,6 +66,7 @@ export class BrowserSessionStore {
     for (const [id, session] of this.sessions.entries()) {
       if (session.expiresAt <= now) {
         session.cookieJar.clear();
+        session.urlTokenCache.clear();
         session.aesKey.fill(0);
         this.sessions.delete(id);
       }
@@ -86,6 +89,7 @@ export class BrowserSessionStore {
       sessionId,
       aesKey: this.deriveSessionKey(sessionId),
       cookieJar: new SessionCookieJar(),
+      urlTokenCache: new Map(),
       createdAt: now,
       expiresAt: now + this.sessionTtlMs,
     };
@@ -101,6 +105,7 @@ export class BrowserSessionStore {
     if (!session) return null;
     if (session.expiresAt <= now) {
       session.cookieJar.clear();
+      session.urlTokenCache.clear();
       session.aesKey.fill(0);
       this.sessions.delete(sessionId);
       return null;
@@ -112,6 +117,7 @@ export class BrowserSessionStore {
     const session = this.sessions.get(sessionId);
     if (session) {
       session.cookieJar.clear();
+      session.urlTokenCache.clear();
       session.aesKey.fill(0);
       this.sessions.delete(sessionId);
     }
@@ -125,7 +131,19 @@ export class BrowserSessionStore {
   }
 
   encryptUrlForSession(session: BrowserSession, targetUrl: string): string {
-    return encryptUrl(session.aesKey, targetUrl, `browser:${session.sessionId}`);
+    const cached = session.urlTokenCache.get(targetUrl);
+    if (cached !== undefined) {
+      session.urlTokenCache.delete(targetUrl);
+      session.urlTokenCache.set(targetUrl, cached);
+      return cached;
+    }
+    const token = encryptUrl(session.aesKey, targetUrl, `browser:${session.sessionId}`);
+    if (session.urlTokenCache.size >= MAX_URL_TOKEN_CACHE_ENTRIES) {
+      const oldest = session.urlTokenCache.keys().next().value;
+      if (oldest !== undefined) session.urlTokenCache.delete(oldest);
+    }
+    session.urlTokenCache.set(targetUrl, token);
+    return token;
   }
 
   decryptUrlForSession(session: BrowserSession, token: string): string {

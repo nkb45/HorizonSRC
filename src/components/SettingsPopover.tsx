@@ -1,7 +1,11 @@
 import { Check, Cookie, Film, Image, KeyRound, Settings, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { HeadlessEngineId, HeadlessStatusSnapshot } from '../core/headlessClient';
+import type {
+  HeadlessEngineId,
+  HeadlessRenderMode,
+  HeadlessStatusSnapshot,
+} from '../core/headlessClient';
 import type { HomeWallpaper } from '../core/wallpapers';
 import type { AppMode } from './TabStrip';
 
@@ -15,6 +19,10 @@ interface SettingsPopoverProps {
   headlessStatus?: HeadlessStatusSnapshot | null;
   headlessEngine?: HeadlessEngineId;
   onHeadlessEngineChange?: (engine: HeadlessEngineId) => void;
+  headlessRenderMode?: HeadlessRenderMode;
+  onHeadlessRenderModeChange?: (mode: HeadlessRenderMode) => void;
+  onStopHeadlessEngine?: (engine?: HeadlessEngineId) => void;
+  onSettingsOpen?: () => void;
   headlessBlockMedia?: boolean;
   onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
   wallpapers?: HomeWallpaper[];
@@ -32,6 +40,10 @@ export function SettingsPopover({
   headlessStatus = null,
   headlessEngine = 'chromium',
   onHeadlessEngineChange,
+  headlessRenderMode = 'dom',
+  onHeadlessRenderModeChange,
+  onStopHeadlessEngine,
+  onSettingsOpen,
   headlessBlockMedia = true,
   onToggleHeadlessBlockMedia,
   wallpapers = [],
@@ -71,7 +83,11 @@ export function SettingsPopover({
     <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) onSettingsOpen?.();
+        }}
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label="Settings"
@@ -152,9 +168,15 @@ export function SettingsPopover({
               <div className="mt-3 border-t border-white/[0.10] pt-2.5">
                 <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium tracking-wider text-white/50 uppercase">
                   <span>Engine</span>
-                  <span className="text-[9.5px] normal-case tracking-normal text-white/40">
-                    1 active
-                  </span>
+                  {headlessStatus?.browserRunning && onStopHeadlessEngine && (
+                    <button
+                      type="button"
+                      onClick={() => onStopHeadlessEngine()}
+                      className="cursor-pointer rounded-[2px] border border-white/[0.18] bg-white/[0.08] px-1.5 py-0.5 text-[9.5px] normal-case tracking-normal text-white/85 hover:bg-white/[0.18] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+                    >
+                      Stop all
+                    </button>
+                  )}
                 </div>
                 <div
                   className="grid grid-cols-2 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
@@ -181,20 +203,99 @@ export function SettingsPopover({
                             : eng.unavailableReason || `${eng.label} unavailable`
                         }
                         onClick={() => onHeadlessEngineChange(eng.id)}
-                        className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
+                        className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
                           isSelected
                             ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
                             : 'text-white/60 hover:text-white'
                         }`}
                       >
-                        {eng.label}
+                        {eng.running && (
+                          <span
+                            aria-hidden="true"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-white/85"
+                          />
+                        )}
+                        <span>{eng.label}</span>
                       </button>
                     );
                   })}
                 </div>
                 <p className="mt-1.5 text-[10px] leading-snug text-white/45">
-                  Obscura is lighter &amp; faster to start. Switching closes the current engine.
+                  Chromium and Obscura run independently across tabs (no auto-switching).
                 </p>
+
+                {onHeadlessRenderModeChange && (() => {
+                  const selectedEngInfo = headlessStatus?.engines.find(
+                    (e) => e.id === headlessEngine
+                  );
+                  const modeOptions: Array<{
+                    id: HeadlessRenderMode;
+                    label: string;
+                    hint: string;
+                  }> = [
+                    {
+                      id: 'dom',
+                      label: 'DOM Rendering',
+                      hint: 'Live DOM/CSS mirror (scriptless sandbox)',
+                    },
+                    {
+                      id: 'screenshot',
+                      label: 'Screenshot',
+                      hint: 'CDP JPEG screencast stream',
+                    },
+                  ];
+                  const selectedModeStatus = selectedEngInfo?.renderModes?.[headlessRenderMode];
+                  return (
+                    <div className="mt-2.5 border-t border-white/[0.08] pt-2.5">
+                      <div className="mb-1.5 text-[10px] font-medium tracking-wider text-white/50 uppercase">
+                        Display
+                      </div>
+                      <div
+                        className="grid grid-cols-2 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
+                        role="group"
+                        aria-label="Headless display mode"
+                      >
+                        {modeOptions.map((opt) => {
+                          const modeStatus = selectedEngInfo?.renderModes?.[opt.id];
+                          const disabled = modeStatus ? !modeStatus.available : false;
+                          const isSelected = headlessRenderMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              disabled={disabled}
+                              title={
+                                disabled
+                                  ? modeStatus?.reason || `${opt.label} unavailable on ${headlessEngine}`
+                                  : opt.hint
+                              }
+                              onClick={() => onHeadlessRenderModeChange(opt.id)}
+                              className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
+                                isSelected
+                                  ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                                  : 'text-white/60 hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {selectedEngInfo && !selectedEngInfo.available && (
+                        <p className="mt-1.5 rounded-[3px] border border-white/[0.10] bg-white/[0.05] px-2 py-1 text-[10px] leading-snug text-white/70">
+                          {selectedEngInfo.unavailableReason || `${selectedEngInfo.label} is unavailable.`}
+                        </p>
+                      )}
+                      {selectedEngInfo?.available && selectedModeStatus && !selectedModeStatus.available && (
+                        <p className="mt-1.5 rounded-[3px] border border-white/[0.10] bg-white/[0.05] px-2 py-1 text-[10px] leading-snug text-white/70">
+                          {selectedModeStatus.reason}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 

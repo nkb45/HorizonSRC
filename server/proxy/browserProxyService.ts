@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import * as cheerio from 'cheerio';
 import { config } from '../config.ts';
@@ -213,8 +214,55 @@ function decryptTarget(session: BrowserSession, encryptedToken: string): string 
   return validateTargetUrl(decrypted, config.allowedPorts).toString();
 }
 
+const MAX_SESSION_REWRITTEN_JS_ENTRIES = 32;
+const sessionRewrittenJsCache = new WeakMap<
+  BrowserSession,
+  Map<string, { body: Buffer; contentHash: string }>
+>();
+
+function getSessionRewrittenJs(
+  session: BrowserSession,
+  targetUrl: string,
+  contentHash: string
+): Buffer | null {
+  const map = sessionRewrittenJsCache.get(session);
+  if (!map) return null;
+  const hit = map.get(targetUrl);
+  if (!hit || hit.contentHash !== contentHash) return null;
+  map.delete(targetUrl);
+  map.set(targetUrl, hit);
+  return hit.body;
+}
+
+function setSessionRewrittenJs(
+  session: BrowserSession,
+  targetUrl: string,
+  contentHash: string,
+  body: Buffer
+): void {
+  let map = sessionRewrittenJsCache.get(session);
+  if (!map) {
+    map = new Map();
+    sessionRewrittenJsCache.set(session, map);
+  }
+  if (map.has(targetUrl)) map.delete(targetUrl);
+  if (map.size >= MAX_SESSION_REWRITTEN_JS_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(targetUrl, { body, contentHash });
+}
+
+// Fast-path check before invoking cheerio XML parser on SVG assets.
+// Includes numeric/named entity marker `&#` so obfuscated payloads still go through full XML sanitization.
+const POTENTIALLY_UNSAFE_SVG_RE = /<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=|javascript\s*:|&#/i;
+
 function sanitizeSvgBuffer(rawSvg: Buffer): Buffer {
-  const $ = cheerio.load(rawSvg.toString('utf8'), { xmlMode: true });
+  const text = rawSvg.toString('utf8');
+  if (!POTENTIALLY_UNSAFE_SVG_RE.test(text)) {
+    return rawSvg;
+  }
+  const $ = cheerio.load(text, { xmlMode: true });
   $('script, foreignObject').remove();
   $('*').each((_idx, el) => {
     const attribs = (el as unknown as { attribs?: Record<string, string> }).attribs;
@@ -704,14 +752,22 @@ async function executeBrowserAssetStream(
     const cachedJs = staticAssetCache.get(`raw-js:${targetUrl}`);
     if (cachedJs) {
       proxyDiagnostics.recordCacheHit();
-      const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
-      const rewritten = rewriteJavaScriptAst(cachedJs.body.toString('utf8'), {
-        baseUrl: cachedJs.finalUrl || targetUrl,
-        buildAssetUrl,
-        maxBytes: config.jsRewriteMaxBytes,
-        mode: 'auto',
-      });
-      const body = rewritten.modified ? Buffer.from(rewritten.code, 'utf8') : cachedJs.body;
+      const contentHash =
+        cachedJs.contentHash ||
+        crypto.createHash('sha256').update(cachedJs.body).digest('base64url');
+      let body = getSessionRewrittenJs(session, targetUrl, contentHash);
+      if (!body) {
+        const buildAssetUrl = createMemoizedAssetUrlBuilder(session);
+        const rewritten = rewriteJavaScriptAst(cachedJs.body.toString('utf8'), {
+          baseUrl: cachedJs.finalUrl || targetUrl,
+          buildAssetUrl,
+          maxBytes: config.jsRewriteMaxBytes,
+          mode: 'auto',
+          cacheKey: contentHash,
+        });
+        body = rewritten.modified ? Buffer.from(rewritten.code, 'utf8') : cachedJs.body;
+        setSessionRewrittenJs(session, targetUrl, contentHash, body);
+      }
       proxyDiagnostics.record({
         sessionId: session.sessionId,
         kind: 'asset',
@@ -913,6 +969,10 @@ async function executeBrowserAssetStream(
       }
       if (!readRes.exceeded) {
         try {
+          const contentHash = crypto
+            .createHash('sha256')
+            .update(readRes.buffer)
+            .digest('base64url');
           if (cacheInfo.cacheable) {
             staticAssetCache.set(
               `raw-js:${targetUrl}`,
@@ -920,6 +980,7 @@ async function executeBrowserAssetStream(
                 statusCode: upstream.statusCode,
                 contentType: upstream.contentType,
                 body: readRes.buffer,
+                contentHash,
                 finalUrl: upstream.finalUrl,
                 etag: upstream.headers['etag'],
                 lastModified: upstream.headers['last-modified'],
@@ -933,8 +994,12 @@ async function executeBrowserAssetStream(
             buildAssetUrl,
             maxBytes: config.jsRewriteMaxBytes,
             mode: 'auto',
+            cacheKey: contentHash,
           });
           const body = rewritten.modified ? Buffer.from(rewritten.code, 'utf8') : readRes.buffer;
+          if (cacheInfo.cacheable) {
+            setSessionRewrittenJs(session, targetUrl, contentHash, body);
+          }
           proxyDiagnostics.record({
             sessionId: session.sessionId,
             kind: 'asset',

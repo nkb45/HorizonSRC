@@ -8,11 +8,25 @@ import { chromium } from 'playwright';
 import { config } from '../config.ts';
 import { logger } from '../utils/logger.ts';
 import {
+  DOM_MIRROR_INPAGE_SCRIPT,
+  type DomResourceEntry,
+  sanitizeDomDelta,
+  sanitizeDomSnapshot,
+  SessionDomResourceStore,
+} from './domMirror.ts';
+import {
+  buildRenderModeStatuses,
+  ENGINE_CAPABILITIES,
+  probeClosedShadowRootCount,
+} from './engineAdapter.ts';
+import {
   sanitizeDiagnosticText,
   validateChromiumRequestUrl,
   validateHeadlessNavigationUrl,
 } from './headlessGuard.ts';
 import type {
+  DomMirrorDelta,
+  DomMirrorSnapshot,
   HeadlessClientCommand,
   HeadlessDiagnosticEntry,
   HeadlessEngineId,
@@ -81,10 +95,24 @@ export interface HeadlessTabHandle {
   screencastActive: boolean;
   screencastConsumers: Set<FrameConsumer>;
   frameListener: ((params: { data: string; sessionId: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) => void) | null;
+  domConsumers: Set<DomConsumer>;
+  domMirrorActive: boolean;
+  domBindingExposed: boolean;
+  domDeltaCount: number;
+  domBytesSent: number;
+  domCompatNotifiedUrl: string;
 }
 
 export interface FrameConsumer {
   onFrame: (frame: { data: string; width: number; height: number; ts: number }) => void;
+  onState: (tab: HeadlessTabSnapshot, cookieCount: number, blockHeavyMedia: boolean) => void;
+  onDiagnostic: (entry: HeadlessDiagnosticEntry) => void;
+  onError: (code: string, message: string) => void;
+}
+
+export interface DomConsumer {
+  onSnapshot: (snapshot: DomMirrorSnapshot) => void;
+  onDelta: (delta: DomMirrorDelta) => void;
   onState: (tab: HeadlessTabSnapshot, cookieCount: number, blockHeavyMedia: boolean) => void;
   onDiagnostic: (entry: HeadlessDiagnosticEntry) => void;
   onError: (code: string, message: string) => void;
@@ -95,6 +123,7 @@ interface HeadlessSession {
   engine: HeadlessEngineId;
   context: BrowserContext;
   tabs: Map<string, HeadlessTabHandle>;
+  domResources: SessionDomResourceStore;
   createdAt: number;
   lastActivityAt: number;
   expiresAt: number;
@@ -106,6 +135,26 @@ interface HeadlessSession {
 function clamp(n: number, min: number, max: number): number {
   const safe = Number.isFinite(n) ? n : min;
   return Math.min(max, Math.max(min, Math.round(safe)));
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<void> {
+  return Promise.race([
+    promise.then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      if (typeof timer.unref === 'function') timer.unref();
+    }),
+  ]);
+}
+
+function forceKillPid(pid: number | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, 0);
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // process already exited or inaccessible
+  }
 }
 
 function resolveObscuraExecutable(): string | null {
@@ -162,15 +211,31 @@ interface ObscuraProcessHandle {
   close: () => Promise<void>;
 }
 
+interface EngineSlot {
+  browser: Browser | null;
+  obscuraHandle: ObscuraProcessHandle | null;
+  browserLaunching: Promise<Browser> | null;
+  closingPromise: Promise<void> | null;
+  launchGeneration: number;
+  browserVersion: string | null;
+}
+
+function createEmptyEngineSlot(): EngineSlot {
+  return {
+    browser: null,
+    obscuraHandle: null,
+    browserLaunching: null,
+    closingPromise: null,
+    launchGeneration: 0,
+    browserVersion: null,
+  };
+}
+
 class HeadlessBrowserManager {
-  private browser: Browser | null = null;
-  private activeEngine: HeadlessEngineId | null = null;
-  private obscuraHandle: ObscuraProcessHandle | null = null;
-  private browserLaunching: Promise<Browser> | null = null;
-  private launchingEngine: HeadlessEngineId | null = null;
-  private launchGeneration = 0;
-  private closingPromise: Promise<void> | null = null;
-  private browserVersion: string | null = null;
+  private engines: Record<HeadlessEngineId, EngineSlot> = {
+    chromium: createEmptyEngineSlot(),
+    obscura: createEmptyEngineSlot(),
+  };
   private lastUnavailableReason: string | null = null;
   private sessions = new Map<string, HeadlessSession>();
   private reaperTimer: NodeJS.Timeout | null = null;
@@ -198,29 +263,47 @@ class HeadlessBrowserManager {
     return this.getMemoryRssMb() >= config.headlessMemoryLimitMb;
   }
 
-  getStatus(): HeadlessStatusSnapshot {
-    if (this.browser && !this.browser.isConnected()) {
-      void this.closeCurrentBrowser();
+  private countSessionsForEngine(engine: HeadlessEngineId): number {
+    let count = 0;
+    for (const s of this.sessions.values()) {
+      if (s.engine === engine) count += 1;
     }
-    const isRunning = Boolean(this.browser?.isConnected());
-    const runningEngine = isRunning ? this.activeEngine : null;
+    return count;
+  }
+
+  getStatus(): HeadlessStatusSnapshot {
+    for (const id of ENGINE_ORDER) {
+      const slot = this.engines[id];
+      if (slot.browser && !slot.browser.isConnected()) {
+        void this.closeEngine(id);
+      }
+    }
+
     const engines: HeadlessEngineInfo[] = ENGINE_ORDER.map((id) => {
+      const slot = this.engines[id];
       const execPath = resolveEngineExecutable(id);
       const engineAvailable = config.headlessEnabled && Boolean(execPath);
+      const running = Boolean(slot.browser?.isConnected());
+      const unavailableReason = !config.headlessEnabled
+        ? 'Disabled by server configuration.'
+        : !execPath
+          ? `${ENGINE_LABELS[id]} binary is not installed on this server.`
+          : null;
       return {
         id,
         label: ENGINE_LABELS[id],
         available: engineAvailable,
-        running: runningEngine === id,
+        running,
         streamingMode: 'cdp',
-        unavailableReason: !config.headlessEnabled
-          ? 'Disabled by server configuration.'
-          : !execPath
-            ? `${ENGINE_LABELS[id]} binary is not installed on this server.`
-            : null,
+        unavailableReason,
+        capabilities: ENGINE_CAPABILITIES[id],
+        renderModes: buildRenderModeStatuses(id, engineAvailable, unavailableReason),
       };
     });
 
+    const runningEngines = engines.filter((e) => e.running);
+    const primaryRunning = runningEngines[0] ?? null;
+    const isRunning = runningEngines.length > 0;
     const activeTabs = Array.from(this.sessions.values()).reduce(
       (sum, s) => sum + s.tabs.size,
       0
@@ -239,8 +322,8 @@ class HeadlessBrowserManager {
       enabled: config.headlessEnabled,
       available: anyAvailable,
       browserRunning: isRunning,
-      browserVersion: this.browserVersion,
-      activeEngine: runningEngine,
+      browserVersion: primaryRunning ? this.engines[primaryRunning.id].browserVersion : null,
+      activeEngine: primaryRunning ? primaryRunning.id : null,
       defaultEngine: config.headlessDefaultEngine,
       engines,
       unavailableReason,
@@ -256,78 +339,89 @@ class HeadlessBrowserManager {
     };
   }
 
-  private clearBrowserState(): void {
-    this.browser = null;
-    this.activeEngine = null;
-    this.obscuraHandle = null;
-    this.browserVersion = null;
+  private clearEngineSlot(engine: HeadlessEngineId): void {
+    const slot = this.engines[engine];
+    slot.browser = null;
+    slot.obscuraHandle = null;
+    slot.browserVersion = null;
   }
 
   private async closeBrowserInstance(
     b: Browser | null,
     obs: ObscuraProcessHandle | null,
-    prevEngine: HeadlessEngineId | null
+    engine: HeadlessEngineId
   ): Promise<void> {
-    const withTimeout = <T,>(promise: Promise<T>, ms = 5_000): Promise<void> =>
-      Promise.race([
-        promise.then(() => undefined, () => undefined),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, ms);
-          if (typeof timer.unref === 'function') timer.unref();
-        }),
-      ]);
-
-    if (b) {
-      await withTimeout(b.close());
-    }
     if (obs) {
-      await withTimeout(obs.close());
+      // Stop CDP client and Obscura server process in parallel so a hung CDP close never blocks shutdown
+      await Promise.all([
+        b ? withTimeout(b.close(), 1_500) : Promise.resolve(),
+        withTimeout(obs.close(), 4_000),
+      ]);
+      forceKillPid(obs.pid);
+    } else if (b) {
+      await withTimeout(b.close(), 5_000);
     }
     if (b || obs) {
-      logger.info('headless.browser.closed', { engine: prevEngine ?? 'unknown' });
+      logger.info('headless.browser.closed', { engine });
     }
   }
 
-  private async closeCurrentBrowser(): Promise<void> {
-    this.launchGeneration += 1;
+  private async closeEngine(engine: HeadlessEngineId): Promise<void> {
+    const slot = this.engines[engine];
+    slot.launchGeneration += 1;
 
-    if (this.closingPromise) {
-      await this.closingPromise;
+    if (slot.closingPromise) {
+      await slot.closingPromise;
     }
 
-    const prevEngine = this.activeEngine;
-    const b = this.browser;
-    const obs = this.obscuraHandle;
-    if (!b && !obs && !this.activeEngine && !this.browserVersion) {
+    const b = slot.browser;
+    const obs = slot.obscuraHandle;
+    if (!b && !obs && !slot.browserVersion) {
       return;
     }
-    this.clearBrowserState();
+    this.clearEngineSlot(engine);
 
-    const task = this.closeBrowserInstance(b, obs, prevEngine);
-    this.closingPromise = task;
+    const task = this.closeBrowserInstance(b, obs, engine);
+    slot.closingPromise = task;
     try {
       await task;
     } finally {
-      if (this.closingPromise === task) {
-        this.closingPromise = null;
+      if (slot.closingPromise === task) {
+        slot.closingPromise = null;
       }
     }
   }
 
-  private async destroyAllSessions(): Promise<void> {
-    this.launchGeneration += 1;
-    const pendingLaunch = this.browserLaunching;
-    const ids = Array.from(this.sessions.keys());
+  private async destroySessionsForEngine(engine: HeadlessEngineId): Promise<void> {
+    const slot = this.engines[engine];
+    slot.launchGeneration += 1;
+    const pendingLaunch = slot.browserLaunching;
+    const ids = Array.from(this.sessions.entries())
+      .filter(([, s]) => s.engine === engine)
+      .map(([sid]) => sid);
     for (const sid of ids) {
       await this.destroySession(sid);
     }
-    await this.closeCurrentBrowser();
+    await this.closeEngine(engine);
     if (pendingLaunch) {
       await pendingLaunch.catch(() => {});
     }
-    if (this.browser || this.obscuraHandle || this.activeEngine) {
-      await this.closeCurrentBrowser();
+    if (slot.browser || slot.obscuraHandle) {
+      await this.closeEngine(engine);
     }
+  }
+
+  private async destroyAllSessions(): Promise<void> {
+    await Promise.all(ENGINE_ORDER.map((id) => this.destroySessionsForEngine(id)));
+  }
+
+  async stopActiveEngine(engine?: HeadlessEngineId): Promise<HeadlessStatusSnapshot> {
+    if (engine && isValidHeadlessEngine(engine)) {
+      await this.destroySessionsForEngine(engine);
+    } else {
+      await this.destroyAllSessions();
+    }
+    return this.getStatus();
   }
 
   private async launchEngineInstance(
@@ -345,7 +439,7 @@ class HeadlessBrowserManager {
           ? { OBSCURA_BINARY_PATH: config.obscuraExecutablePath }
           : undefined,
       });
-      if (generation !== this.launchGeneration || this.shuttingDown) {
+      if (generation !== this.engines[engine].launchGeneration || this.shuttingDown) {
         await obs.close().catch(() => {});
         throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
       }
@@ -426,39 +520,22 @@ class HeadlessBrowserManager {
       );
     }
 
-    if (this.closingPromise) {
-      await this.closingPromise;
+    const slot = this.engines[engine];
+
+    if (slot.closingPromise) {
+      await slot.closingPromise;
     }
 
-    if (this.browser && !this.browser.isConnected()) {
-      await this.closeCurrentBrowser();
+    if (slot.browser && !slot.browser.isConnected()) {
+      await this.closeEngine(engine);
     }
 
-    // Strict single-active-engine invariant: refuse launching a second engine concurrently
-    if (this.browser && this.browser.isConnected()) {
-      if (this.activeEngine === engine) {
-        return this.browser;
-      }
-      if (this.sessions.size === 0) {
-        await this.closeCurrentBrowser();
-      } else {
-        throw new HeadlessError(
-          'ENGINE_CONFLICT',
-          `${ENGINE_LABELS[this.activeEngine ?? 'chromium']} is currently running. Only 1 browser engine can run at a time.`,
-          409
-        );
-      }
+    if (slot.browser && slot.browser.isConnected()) {
+      return slot.browser;
     }
 
-    if (this.browserLaunching) {
-      if (this.launchingEngine === engine) {
-        return this.browserLaunching;
-      }
-      throw new HeadlessError(
-        'ENGINE_CONFLICT',
-        `Another browser engine (${ENGINE_LABELS[this.launchingEngine ?? 'chromium']}) is currently starting.`,
-        409
-      );
+    if (slot.browserLaunching) {
+      return slot.browserLaunching;
     }
 
     if (this.isMemoryPressured()) {
@@ -469,23 +546,21 @@ class HeadlessBrowserManager {
       );
     }
 
-    const myGeneration = ++this.launchGeneration;
-    this.launchingEngine = engine;
+    const myGeneration = ++slot.launchGeneration;
     const launchPromise = this.launchEngineInstance(engine, execPath, myGeneration)
       .then(async ({ browser: instance, obs }) => {
-        if (myGeneration !== this.launchGeneration || this.shuttingDown) {
+        if (myGeneration !== slot.launchGeneration || this.shuttingDown) {
           await this.closeBrowserInstance(instance, obs, engine);
           throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
         }
 
-        this.browser = instance;
-        this.obscuraHandle = obs;
-        this.activeEngine = engine;
-        this.browserVersion = instance.version();
+        slot.browser = instance;
+        slot.obscuraHandle = obs;
+        slot.browserVersion = instance.version();
         this.lastUnavailableReason = null;
         logger.info('headless.browser.started', {
           engine,
-          version: this.browserVersion,
+          version: slot.browserVersion,
           sandboxEnabled: engine === 'chromium' ? !config.headlessNoSandbox : true,
         });
 
@@ -494,18 +569,23 @@ class HeadlessBrowserManager {
             engine,
             shuttingDown: this.shuttingDown,
           });
-          if (this.browser === instance) {
-            const currentObs = this.obscuraHandle;
-            this.clearBrowserState();
+          if (slot.browser === instance) {
+            const currentObs = slot.obscuraHandle;
+            this.clearEngineSlot(engine);
             if (currentObs) {
               void currentObs.close().catch(() => {});
             }
           } else if (obs) {
             void obs.close().catch(() => {});
           }
-          const existing = Array.from(this.sessions.values());
-          this.sessions.clear();
-          for (const sess of existing) {
+          const affected: HeadlessSession[] = [];
+          for (const [sid, sess] of this.sessions.entries()) {
+            if (sess.engine === engine) {
+              affected.push(sess);
+              this.sessions.delete(sid);
+            }
+          }
+          for (const sess of affected) {
             for (const tab of sess.tabs.values()) {
               for (const consumer of tab.screencastConsumers) {
                 consumer.onError(
@@ -536,13 +616,12 @@ class HeadlessBrowserManager {
         );
       })
       .finally(() => {
-        if (this.browserLaunching === launchPromise) {
-          this.browserLaunching = null;
-          this.launchingEngine = null;
+        if (slot.browserLaunching === launchPromise) {
+          slot.browserLaunching = null;
         }
       });
 
-    this.browserLaunching = launchPromise;
+    slot.browserLaunching = launchPromise;
     return launchPromise;
   }
 
@@ -628,38 +707,19 @@ class HeadlessBrowserManager {
       );
     }
 
-    if (this.closingPromise) {
-      await this.closingPromise;
+    const slot = this.engines[requestedEngine];
+    if (slot.closingPromise) {
+      await slot.closingPromise;
     }
-
-    if (this.browser && !this.browser.isConnected()) {
-      await this.closeCurrentBrowser();
+    if (slot.browser && !slot.browser.isConnected()) {
+      await this.closeEngine(requestedEngine);
     }
-
-    // Reap any orphaned browser left behind with 0 active sessions before checking the engine lock
     if (
-      this.sessions.size === 0 &&
-      !this.browserLaunching &&
-      (this.browser || this.obscuraHandle || this.activeEngine)
+      this.countSessionsForEngine(requestedEngine) === 0 &&
+      !slot.browserLaunching &&
+      (slot.browser || slot.obscuraHandle)
     ) {
-      await this.closeCurrentBrowser();
-    }
-
-    // Strict single-active-engine lock: if switching engines with replaceActive, close old engine completely first
-    const currentEngine =
-      (this.browser?.isConnected() ? this.activeEngine : null) ??
-      this.launchingEngine ??
-      this.activeEngine;
-    if (currentEngine && currentEngine !== requestedEngine) {
-      if (options.replaceActive) {
-        await this.destroyAllSessions();
-      } else {
-        throw new HeadlessError(
-          'ENGINE_CONFLICT',
-          `${ENGINE_LABELS[currentEngine]} is currently active. Only 1 browser engine can run at a time.`,
-          409
-        );
-      }
+      await this.closeEngine(requestedEngine);
     }
 
     if (this.sessions.size >= config.headlessMaxSessions) {
@@ -703,6 +763,7 @@ class HeadlessBrowserManager {
         engine: requestedEngine,
         context,
         tabs: new Map(),
+        domResources: new SessionDomResourceStore(sessionId),
         createdAt: now,
         lastActivityAt: now,
         expiresAt: now + config.headlessSessionTtlMs,
@@ -742,8 +803,8 @@ class HeadlessBrowserManager {
       if (context) {
         await context.close().catch(() => {});
       }
-      if (this.sessions.size === 0) {
-        await this.closeCurrentBrowser();
+      if (this.countSessionsForEngine(requestedEngine) === 0) {
+        await this.closeEngine(requestedEngine);
       }
       throw err;
     }
@@ -827,20 +888,23 @@ class HeadlessBrowserManager {
     this.sessions.delete(sessionId);
 
     for (const tab of session.tabs.values()) {
+      await this.stopDomMirror(tab);
       await this.stopScreencast(tab);
-      await tab.page.close({ runBeforeUnload: false }).catch(() => {});
+      await withTimeout(tab.page.close({ runBeforeUnload: false }), 1_500);
     }
     session.tabs.clear();
-    await session.context.close().catch(() => {});
+    session.domResources.clear();
+    await withTimeout(session.context.close(), 1_500);
 
     logger.info('headless.session.destroyed', { activeSessions: this.sessions.size });
 
-    // Free browser RAM and release engine lock immediately when no sessions remain
+    // Free browser RAM immediately when no sessions remain for this engine
+    const slot = this.engines[session.engine];
     if (
-      this.sessions.size === 0 &&
-      (this.browser || this.obscuraHandle || this.activeEngine || this.browserLaunching)
+      this.countSessionsForEngine(session.engine) === 0 &&
+      (slot.browser || slot.obscuraHandle || slot.browserLaunching)
     ) {
-      await this.closeCurrentBrowser();
+      await this.closeEngine(session.engine);
     }
     return true;
   }
@@ -888,6 +952,12 @@ class HeadlessBrowserManager {
       screencastActive: false,
       screencastConsumers: new Set(),
       frameListener: null,
+      domConsumers: new Set(),
+      domMirrorActive: false,
+      domBindingExposed: false,
+      domDeltaCount: 0,
+      domBytesSent: 0,
+      domCompatNotifiedUrl: '',
     };
 
     page.on('framenavigated', (frame) => {
@@ -926,6 +996,9 @@ class HeadlessBrowserManager {
       }
       handle.isLoading = false;
       void this.emitTabState(session, handle);
+      if (handle.domConsumers.size > 0) {
+        void this.pushDomSnapshot(session, handle);
+      }
     });
 
     page.on('console', (msg) => {
@@ -983,8 +1056,9 @@ class HeadlessBrowserManager {
     const tab = session.tabs.get(tabId);
     if (!tab) return false;
     session.tabs.delete(tabId);
+    await this.stopDomMirror(tab);
     await this.stopScreencast(tab);
-    await tab.page.close({ runBeforeUnload: false }).catch(() => {});
+    await withTimeout(tab.page.close({ runBeforeUnload: false }), 1_500);
     // Closing the last tab in a session destroys the empty session so the active engine lock is released
     if (session.tabs.size === 0) {
       await this.destroySession(sessionId);
@@ -1048,6 +1122,9 @@ class HeadlessBrowserManager {
       tab.isLoading = false;
       tab.lastActivityAt = Date.now();
       await this.emitTabState(session, tab);
+      if (tab.domConsumers.size > 0) {
+        void this.pushDomSnapshot(session, tab);
+      }
     }
 
     return this.snapshotTab(tab);
@@ -1147,6 +1224,185 @@ class HeadlessBrowserManager {
     }
   }
 
+  getDomResource(
+    sessionId: string,
+    token: string
+  ): { session: HeadlessSession; entry: DomResourceEntry; store: SessionDomResourceStore } {
+    const session = this.requireSession(sessionId);
+    const entry = session.domResources.get(token);
+    if (!entry) {
+      throw new HeadlessError('RESOURCE_NOT_FOUND', 'DOM resource token not found.', 404);
+    }
+    return { session, entry, store: session.domResources };
+  }
+
+  async attachDomConsumer(
+    sessionId: string,
+    tabId: string,
+    consumer: DomConsumer
+  ): Promise<void> {
+    const { session, tab } = this.getTab(sessionId, tabId);
+    tab.domConsumers.add(consumer);
+    tab.lastActivityAt = Date.now();
+
+    await this.emitTabState(session, tab);
+    await this.ensureDomMirrorBinding(session, tab);
+    await this.pushDomSnapshot(session, tab);
+  }
+
+  async detachDomConsumer(sessionId: string, tabId: string, consumer: DomConsumer): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    const tab = session?.tabs.get(tabId);
+    if (!tab) return;
+    tab.domConsumers.delete(consumer);
+    if (tab.domConsumers.size === 0) {
+      await this.stopDomMirror(tab);
+    }
+  }
+
+  private async ensureDomMirrorBinding(
+    session: HeadlessSession,
+    tab: HeadlessTabHandle
+  ): Promise<void> {
+    if (!tab.domBindingExposed) {
+      tab.domBindingExposed = true;
+      try {
+        await tab.page.exposeFunction('__hzDomEmit', (raw: string) => {
+          if (tab.domConsumers.size === 0) return;
+          let msg: { kind?: string; payload?: unknown };
+          try {
+            msg = JSON.parse(raw) as { kind?: string; payload?: unknown };
+          } catch {
+            return;
+          }
+          if (msg.kind === 'delta' && msg.payload) {
+            const baseUrl = tab.page.url() || tab.url || 'about:blank';
+            const cleanDelta = sanitizeDomDelta(
+              msg.payload as DomMirrorDelta,
+              baseUrl,
+              session.domResources
+            );
+            const encodedLen = Buffer.byteLength(JSON.stringify(cleanDelta), 'utf8');
+            tab.domDeltaCount += 1;
+            tab.domBytesSent += encodedLen;
+            cleanDelta.stats.deltaCount = tab.domDeltaCount;
+            cleanDelta.stats.bytesSent = tab.domBytesSent;
+            for (const c of tab.domConsumers) {
+              c.onDelta(cleanDelta);
+            }
+          } else if (msg.kind === 'snapshot' && msg.payload) {
+            void this.emitSanitizedDomSnapshot(session, tab, msg.payload as DomMirrorSnapshot);
+          }
+        });
+      } catch {
+        // Function may already be exposed on this page
+      }
+      try {
+        await tab.page.addInitScript({ content: DOM_MIRROR_INPAGE_SCRIPT });
+      } catch {
+        // Ignore if page already closed
+      }
+    }
+  }
+
+  private async emitSanitizedDomSnapshot(
+    session: HeadlessSession,
+    tab: HeadlessTabHandle,
+    raw: DomMirrorSnapshot
+  ): Promise<void> {
+    let closedShadowCount = 0;
+    if (ENGINE_CAPABILITIES[session.engine].shadowDomClosedDetect) {
+      try {
+        if (!tab.cdp) {
+          tab.cdp = await session.context.newCDPSession(tab.page);
+        }
+        closedShadowCount = await probeClosedShadowRootCount(session.engine, tab.cdp);
+      } catch {
+        closedShadowCount = 0;
+      }
+    }
+
+    const clean = sanitizeDomSnapshot(raw, session.domResources, closedShadowCount);
+    const encodedLen = Buffer.byteLength(JSON.stringify(clean), 'utf8');
+    tab.domBytesSent += encodedLen;
+    clean.stats.deltaCount = tab.domDeltaCount;
+    clean.stats.bytesSent = tab.domBytesSent;
+
+    for (const c of tab.domConsumers) {
+      c.onSnapshot(clean);
+    }
+
+    // Emit honest compatibility diagnostics once per navigated URL
+    if (clean.url && clean.url !== 'about:blank' && tab.domCompatNotifiedUrl !== clean.url) {
+      tab.domCompatNotifiedUrl = clean.url;
+      const notes: string[] = [];
+      if (clean.stats.canvasCount > 0) {
+        notes.push(`${clean.stats.canvasCount} canvas/WebGL element(s) detected (switch to Screenshot mode for pixels)`);
+      }
+      if (clean.stats.crossOriginIframeCount > 0) {
+        notes.push(`${clean.stats.crossOriginIframeCount} cross-origin iframe(s) cannot be mirrored directly`);
+      }
+      if (clean.stats.closedShadowCount > 0) {
+        notes.push(`${clean.stats.closedShadowCount} closed Shadow DOM root(s) detected (inaccessible)`);
+      }
+      if (clean.stats.truncated) {
+        const cap = clean.stats.maxNodes ?? 12_000;
+        const omitted = clean.stats.omittedNodes ?? 0;
+        notes.push(`Large DOM capped at ${cap} nodes (${omitted} omitted); switch to Screenshot mode for the full page`);
+      }
+      if (notes.length > 0) {
+        const entry = this.recordDiagnostic(session, 'compat', notes.join('; '));
+        this.emitDiagnostic(session, tab, entry);
+      }
+    }
+  }
+
+  async pushDomSnapshot(session: HeadlessSession, tab: HeadlessTabHandle): Promise<void> {
+    if (tab.domConsumers.size === 0) return;
+    try {
+      const raw = await tab.page.evaluate(
+        (script) => {
+          // Ensure mirror script is present even on pages opened before DOM consumer attached
+          if (!(window as unknown as { __hzDomMirror?: unknown }).__hzDomMirror) {
+            (0, eval)(script);
+          }
+          const mirror = (window as unknown as {
+            __hzDomMirror?: { start: () => unknown };
+          }).__hzDomMirror;
+          return mirror ? mirror.start() : null;
+        },
+        DOM_MIRROR_INPAGE_SCRIPT
+      );
+      tab.domMirrorActive = true;
+      if (raw && typeof raw === 'object') {
+        await this.emitSanitizedDomSnapshot(session, tab, raw as DomMirrorSnapshot);
+      }
+    } catch (err) {
+      const entry = this.recordDiagnostic(
+        session,
+        'dom_sync',
+        `DOM snapshot failed: ${err instanceof Error ? err.message : 'unknown'}`
+      );
+      this.emitDiagnostic(session, tab, entry);
+    }
+  }
+
+  private async stopDomMirror(tab: HeadlessTabHandle): Promise<void> {
+    if (!tab.domMirrorActive) return;
+    tab.domMirrorActive = false;
+    try {
+      await withTimeout(
+        tab.page.evaluate(() => {
+          const mirror = (window as unknown as { __hzDomMirror?: { stop: () => void } }).__hzDomMirror;
+          if (mirror) mirror.stop();
+        }),
+        800
+      );
+    } catch {
+      // ignore teardown errors
+    }
+  }
+
   private async startScreencast(session: HeadlessSession, tab: HeadlessTabHandle): Promise<void> {
     if (tab.screencastActive) return;
 
@@ -1190,24 +1446,24 @@ class HeadlessBrowserManager {
   }
 
   private async stopScreencast(tab: HeadlessTabHandle): Promise<void> {
-    if (!tab.cdp) {
-      tab.screencastActive = false;
-      return;
-    }
+    const cdp = tab.cdp;
+    const listener = tab.frameListener;
+    const wasActive = tab.screencastActive;
+    tab.cdp = null;
+    tab.frameListener = null;
+    tab.screencastActive = false;
+    if (!cdp) return;
+
     try {
-      if (tab.screencastActive) {
-        await tab.cdp.send('Page.stopScreencast').catch(() => {});
+      if (wasActive) {
+        await withTimeout(cdp.send('Page.stopScreencast'), 800);
       }
-      if (tab.frameListener) {
-        tab.cdp.off('Page.screencastFrame', tab.frameListener);
-        tab.frameListener = null;
+      if (listener) {
+        cdp.off('Page.screencastFrame', listener);
       }
-      await tab.cdp.detach().catch(() => {});
+      await withTimeout(cdp.detach(), 800);
     } catch {
       // ignore teardown errors
-    } finally {
-      tab.cdp = null;
-      tab.screencastActive = false;
     }
   }
 
@@ -1310,6 +1566,162 @@ class HeadlessBrowserManager {
         }
         return;
       }
+      case 'domRequestSnapshot': {
+        await this.pushDomSnapshot(session, tab);
+        return;
+      }
+      case 'domClick': {
+        const button = cmd.button ?? 'left';
+        const clickCount = cmd.clickCount ?? 1;
+        const point = await tab.page
+          .evaluate(
+            ({ id, rx, ry }) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: {
+                  getNodePoint: (id: number, rx?: number, ry?: number) => { x: number; y: number } | null;
+                };
+              }).__hzDomMirror;
+              return mirror ? mirror.getNodePoint(id, rx, ry) : null;
+            },
+            { id: cmd.nodeId, rx: cmd.relX, ry: cmd.relY }
+          )
+          .catch(() => null);
+
+        if (point) {
+          await tab.page.mouse.click(
+            clamp(point.x, 0, tab.viewport.width),
+            clamp(point.y, 0, tab.viewport.height),
+            { button, clickCount }
+          );
+        } else {
+          await tab.page
+            .evaluate(
+              ({ id, btn, cnt }) => {
+                const mirror = (window as unknown as {
+                  __hzDomMirror?: {
+                    clickNode: (id: number, btn: string, cnt: number) => boolean;
+                  };
+                }).__hzDomMirror;
+                return mirror ? mirror.clickNode(id, btn, cnt) : false;
+              },
+              { id: cmd.nodeId, btn: button, cnt: clickCount }
+            )
+            .catch(() => false);
+        }
+        return;
+      }
+      case 'domPointer': {
+        const point = await tab.page
+          .evaluate(
+            ({ id, rx, ry }) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: {
+                  getNodePoint: (id: number, rx?: number, ry?: number) => { x: number; y: number } | null;
+                };
+              }).__hzDomMirror;
+              return mirror ? mirror.getNodePoint(id, rx, ry) : null;
+            },
+            { id: cmd.nodeId, rx: cmd.relX, ry: cmd.relY }
+          )
+          .catch(() => null);
+        if (!point) return;
+        const x = clamp(point.x, 0, tab.viewport.width);
+        const y = clamp(point.y, 0, tab.viewport.height);
+        if (cmd.eventType === 'move') {
+          await tab.page.mouse.move(x, y);
+        } else if (cmd.eventType === 'down') {
+          await tab.page.mouse.move(x, y);
+          await tab.page.mouse.down({ button: cmd.button ?? 'left' });
+        } else {
+          await tab.page.mouse.move(x, y);
+          await tab.page.mouse.up({ button: cmd.button ?? 'left' });
+        }
+        return;
+      }
+      case 'domInput': {
+        await tab.page
+          .evaluate(
+            ({ id, payload }) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: {
+                  applyInput: (
+                    id: number,
+                    payload: { value?: string; checked?: boolean; selectedIndex?: number }
+                  ) => boolean;
+                };
+              }).__hzDomMirror;
+              return mirror ? mirror.applyInput(id, payload) : false;
+            },
+            {
+              id: cmd.nodeId,
+              payload: {
+                value: cmd.value,
+                checked: cmd.checked,
+                selectedIndex: cmd.selectedIndex,
+              },
+            }
+          )
+          .catch(() => false);
+        return;
+      }
+      case 'domKey': {
+        if (cmd.nodeId !== null) {
+          await tab.page
+            .evaluate((id) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: { focusNode: (id: number | null) => boolean };
+              }).__hzDomMirror;
+              return mirror ? mirror.focusNode(id) : false;
+            }, cmd.nodeId)
+            .catch(() => false);
+        }
+        if (typeof cmd.key === 'string' && cmd.key.length > 0 && cmd.key.length <= 32) {
+          if (cmd.eventType === 'down') await tab.page.keyboard.down(cmd.key);
+          else await tab.page.keyboard.up(cmd.key);
+        }
+        return;
+      }
+      case 'domPaste': {
+        if (cmd.nodeId !== null) {
+          await tab.page
+            .evaluate((id) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: { focusNode: (id: number | null) => boolean };
+              }).__hzDomMirror;
+              return mirror ? mirror.focusNode(id) : false;
+            }, cmd.nodeId)
+            .catch(() => false);
+        }
+        if (typeof cmd.text === 'string' && cmd.text.length > 0) {
+          await tab.page.keyboard.insertText(cmd.text.slice(0, MAX_TEXT_INPUT_LEN));
+        }
+        return;
+      }
+      case 'domScroll': {
+        await tab.page
+          .evaluate(
+            ({ id, x, y }) => {
+              const mirror = (window as unknown as {
+                __hzDomMirror?: { scrollNode: (id: number | null, x: number, y: number) => boolean };
+              }).__hzDomMirror;
+              return mirror ? mirror.scrollNode(id, x, y) : false;
+            },
+            { id: cmd.nodeId, x: Math.round(cmd.x), y: Math.round(cmd.y) }
+          )
+          .catch(() => false);
+        return;
+      }
+      case 'domFocus': {
+        await tab.page
+          .evaluate((id) => {
+            const mirror = (window as unknown as {
+              __hzDomMirror?: { focusNode: (id: number | null) => boolean };
+            }).__hzDomMirror;
+            return mirror ? mirror.focusNode(id) : false;
+          }, cmd.nodeId)
+          .catch(() => false);
+        return;
+      }
     }
   }
 
@@ -1322,13 +1734,16 @@ class HeadlessBrowserManager {
         await this.destroySession(sid);
       }
     }
-    if (
-      this.sessions.size === 0 &&
-      !this.browserLaunching &&
-      (this.browser || this.obscuraHandle || this.activeEngine)
-    ) {
-      logger.info('headless.browser.reaped_orphan', { engine: this.activeEngine ?? 'unknown' });
-      await this.closeCurrentBrowser();
+    for (const id of ENGINE_ORDER) {
+      const slot = this.engines[id];
+      if (
+        this.countSessionsForEngine(id) === 0 &&
+        !slot.browserLaunching &&
+        (slot.browser || slot.obscuraHandle)
+      ) {
+        logger.info('headless.browser.reaped_orphan', { engine: id });
+        await this.closeEngine(id);
+      }
     }
   }
 
@@ -1338,11 +1753,7 @@ class HeadlessBrowserManager {
       clearInterval(this.reaperTimer);
       this.reaperTimer = null;
     }
-    const ids = Array.from(this.sessions.keys());
-    for (const sid of ids) {
-      await this.destroySession(sid);
-    }
-    await this.closeCurrentBrowser();
+    await this.destroyAllSessions();
   }
 }
 
