@@ -38,7 +38,7 @@ HorizonSRC はサーバー側で外部サイトへ代理アクセスし、隔離
 1. **GitHub Private vulnerability reporting（推奨）**
    - リポジトリの **Security** タブ → **Advisories** → **Report a vulnerability** から詳細をお送りください。
 2. **直接連絡**
-   - メールでの連絡が必要な場合は `<連絡先>` までお送りください。
+   - メールでの連絡が必要な場合は `nqbcodes@outlook.jp` までお送りください。
 
 報告時には、可能な範囲で以下の情報を含めていただくと検証がスムーズです。
 
