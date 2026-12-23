@@ -1,0 +1,53 @@
+name: バグ報告 (Bug Report)
+description: 不具合や予期しない動作を報告する
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        不具合の報告ありがとうございます。セキュリティ上の脆弱性については公開 Issue に書かず、`SECURITY.md` の手順に従って非公開で報告してください。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 現象の概要
+      description: 何が起きたか簡潔に教えてください。
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 発生したモード / 領域
+      options:
+        - VBrowser
+        - Headless (Chromium)
+        - Headless (Obscura)
+        - Headless (Lightpanda)
+        - HTML
+        - UI / 設定 / その他
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現手順
+      description: |
+        1. ...
+        2. ...
+      placeholder: |
+        1. モードを〇〇に設定
+        2. △△を開く
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待する動作
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 実行環境
+      description: OS、Node.js バージョン、ブラウザ、デプロイ環境（ローカル / Docker / Render 等）など
+      placeholder: "Node.js v22.x / Chrome / Docker"
