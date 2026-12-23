@@ -1,0 +1,6 @@
+{
+  "name": "HorizonSRC",
+  "description": "SecretRoutingClient - Encrypted browser-based web proxy system with ECDH key exchange, AES-256-GCM URL encryption, Cheerio HTML rewriting, and SSRF protection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
