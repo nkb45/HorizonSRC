@@ -81,7 +81,7 @@ export default function App() {
       setVCookieCount(created.cookieCount);
       return created.sessionId;
     } catch (err) {
-      setVError(err instanceof Error ? err.message : 'VBroser session initialization failed.');
+      setVError(err instanceof Error ? err.message : 'VBrowser session initialization failed.');
       return null;
     } finally {
       setVInitializing(false);
@@ -457,7 +457,7 @@ export default function App() {
       if (!sid) {
         sid = await initVBrowserSession();
         if (!sid) {
-          browser.applyExternalTabError(tabId, 'VBroser session unavailable.');
+          browser.applyExternalTabError(tabId, 'VBrowser session unavailable.');
           return;
         }
       }

@@ -16,28 +16,28 @@ HorizonSRC runs three independent modes inside a single Node.js + Express + WebS
 5. Set environment variables as needed and deploy.
 
 ## Key Environment Variables
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `PORT` | `10000` (Render) | HTTP/WebSocket listen port |
-| `NODE_ENV` | `production` | Serves built Vite `dist/` assets |
-| `REQUIRE_HTTPS` | `true` | Enforce HTTPS in production |
-| `HEADLESS_ENABLED` | `true` | Enable/disable Headless browser mode (`chromium` / `obscura` / `lightpanda`) |
-| `HEADLESS_DEFAULT_ENGINE` | `chromium` | Default engine (`chromium`, `obscura`, or `lightpanda`); UI runs strictly 1 engine at a time (`lightpanda` uses DOM mode only) |
-| `OBSCURA_STEALTH` | `true` | Enable anti-fingerprinting & tracker blocking for Obscura |
-| `OBSCURA_BINARY_PATH` | (auto) | Optional custom Obscura binary path |
-| `LIGHTPANDA_BINARY_PATH` | (auto / `/usr/local/bin/lightpanda` in Docker) | Optional explicit path to the Lightpanda binary |
-| `LIGHTPANDA_CDP_PORT` | `0` | Lightpanda CDP TCP port (`0` allocates a free ephemeral loopback port automatically) |
-| `LIGHTPANDA_CDP_MAX_CONNECTIONS` | (unset) | Optional max CDP connections passed via `--cdp-max-connections` |
-| `HEADLESS_NO_SANDBOX` | `false` | Keep sandbox ON for Chromium; set `true` only if host blocks user namespaces |
-| `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` | (auto) | Optional custom Chromium binary path |
-| `HEADLESS_MAX_SESSIONS` | `1` | Concurrent isolated BrowserContexts |
-| `HEADLESS_MAX_TABS_PER_SESSION` | `2` | Max open tabs per session |
-| `HEADLESS_IDLE_TTL_MS` | `300000` | Idle session cleanup (ms) |
-| `HEADLESS_SESSION_TTL_MS` | `1800000` | Max session lifetime (ms) |
-| `HEADLESS_NAV_TIMEOUT_MS` | `25000` | Per-navigation timeout (ms) |
-| `HEADLESS_MEMORY_LIMIT_MB` | `1400` | Soft RSS safety guard before launching/opening tabs |
-| `HEADLESS_BLOCK_HEAVY_MEDIA` | `true` | Default media blocking to save RAM/bandwidth |
-| `HEADLESS_SCREENCAST_QUALITY` | `62` | JPEG frame quality (1–100) |
+| Variable | Code Default (`server/config.ts`) | Render (`render.yaml` / `Dockerfile`) | Purpose |
+| --- | --- | --- | --- |
+| `PORT` | `3000` | `10000` | HTTP/WebSocket listen port |
+| `NODE_ENV` | `development` | `production` | Serves built Vite `dist/` assets in production |
+| `REQUIRE_HTTPS` | `false` | `true` | Enforce HTTPS in production |
+| `HEADLESS_ENABLED` | `true` | `true` | Enable/disable Headless browser mode (`chromium` / `obscura` / `lightpanda`) |
+| `HEADLESS_DEFAULT_ENGINE` | `chromium` | `chromium` | Default engine (`chromium`, `obscura`, or `lightpanda`); UI runs strictly 1 engine at a time (`lightpanda` uses DOM mode only) |
+| `OBSCURA_STEALTH` | `true` | `true` | Enable anti-fingerprinting & tracker blocking for Obscura |
+| `OBSCURA_BINARY_PATH` | (auto) | (auto) | Optional custom Obscura binary path |
+| `LIGHTPANDA_BINARY_PATH` | (auto) | `/usr/local/bin/lightpanda` | Optional explicit path to the Lightpanda binary |
+| `LIGHTPANDA_CDP_PORT` | `0` | `0` | Lightpanda CDP TCP port (`0` allocates a free ephemeral loopback port automatically) |
+| `LIGHTPANDA_CDP_MAX_CONNECTIONS` | (unset) | (unset) | Optional max CDP connections passed via `--cdp-max-connections` |
+| `HEADLESS_NO_SANDBOX` | `false` | `false` | Keep sandbox ON for Chromium; set `true` only if host blocks user namespaces |
+| `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` | (auto) | (auto) | Optional custom Chromium binary path |
+| `HEADLESS_MAX_SESSIONS` | `3` | `1` | Concurrent isolated BrowserContexts |
+| `HEADLESS_MAX_TABS_PER_SESSION` | `4` | `2` | Max open tabs per session |
+| `HEADLESS_IDLE_TTL_MS` | `300000` | `300000` | Idle session cleanup (ms) |
+| `HEADLESS_SESSION_TTL_MS` | `1200000` | `1800000` | Max session lifetime (ms) |
+| `HEADLESS_NAV_TIMEOUT_MS` | `25000` | `25000` | Per-navigation timeout (ms) |
+| `HEADLESS_MEMORY_LIMIT_MB` | `1400` | `1400` | Soft RSS safety guard before launching/opening tabs |
+| `HEADLESS_BLOCK_HEAVY_MEDIA` | `false` | `true` | Default media blocking to save RAM/bandwidth |
+| `HEADLESS_SCREENCAST_QUALITY` | `68` | `62` | JPEG frame quality (30–90) |
 
 
 ## Verification Status Note

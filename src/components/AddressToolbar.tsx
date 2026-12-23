@@ -102,7 +102,7 @@ export function AddressToolbar({
     mode === 'headless'
       ? `Headless ${engineLabel} isolated session`
       : mode === 'browser'
-        ? 'VBroser isolated encrypted session'
+        ? 'VBrowser isolated encrypted session'
         : session.status === 'ready'
           ? 'HTML encrypted session — click to rotate key'
           : session.status === 'error'

@@ -234,7 +234,7 @@ export function SettingsPopover({
                     : 'text-white/60 hover:text-white'
                 }`}
               >
-                VBroser
+                VBrowser
               </button>
               <button
                 type="button"
