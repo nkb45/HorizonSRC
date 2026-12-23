@@ -138,6 +138,7 @@ function applyBrowserIsolationHeaders(
   );
 
   if (isHtmlPage) {
+    const selfSources = proxyOrigin ? `'self' ${proxyOrigin}` : "'self'";
     const connectSources = ["'self'"];
     if (proxyOrigin) {
       connectSources.push(proxyOrigin);
@@ -148,17 +149,17 @@ function applyBrowserIsolationHeaders(
       'Content-Security-Policy',
       [
         "default-src 'none'",
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-        "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' data: blob:",
-        "font-src 'self' data:",
-        "media-src 'self' blob:",
+        `script-src ${selfSources} 'unsafe-inline' 'unsafe-eval'`,
+        `style-src ${selfSources} 'unsafe-inline'`,
+        `img-src ${selfSources} data: blob:`,
+        `font-src ${selfSources} data:`,
+        `media-src ${selfSources} blob:`,
         `connect-src ${connectSources.join(' ')}`,
-        "frame-src 'self'",
+        `frame-src ${selfSources}`,
         "worker-src 'none'",
         "object-src 'none'",
         "base-uri 'none'",
-        "form-action 'self'",
+        `form-action ${selfSources}`,
       ].join('; ')
     );
   } else {

@@ -143,6 +143,68 @@ function buildRuntimeShimScript(cfg: {
     var OrigSetAttrNS = Element.prototype.setAttributeNS;
     var rewrittenNodes = typeof WeakSet === 'function' ? new WeakSet() : null;
 
+    // 0. Provide isolated in-memory Storage & document.cookie inside opaque-origin sandbox
+    function makeMemoryStorage() {
+      var store = Object.create(null);
+      return {
+        get length() { return Object.keys(store).length; },
+        key: function(i) { var k = Object.keys(store); return i >= 0 && i < k.length ? k[i] : null; },
+        getItem: function(k) { var s = String(k); return Object.prototype.hasOwnProperty.call(store, s) ? store[s] : null; },
+        setItem: function(k, v) { store[String(k)] = String(v); },
+        removeItem: function(k) { delete store[String(k)]; },
+        clear: function() { store = Object.create(null); }
+      };
+    }
+    function ensureStorage(name) {
+      try {
+        var s = window[name];
+        if (s && typeof s.getItem === 'function') return;
+      } catch (_e) {}
+      try {
+        var mem = makeMemoryStorage();
+        Object.defineProperty(window, name, {
+          configurable: true,
+          enumerable: true,
+          get: function() { return mem; }
+        });
+      } catch (_e) {}
+    }
+    ensureStorage('localStorage');
+    ensureStorage('sessionStorage');
+    try {
+      void document.cookie;
+    } catch (_e) {
+      try {
+        var memCookies = Object.create(null);
+        Object.defineProperty(document, 'cookie', {
+          configurable: true,
+          enumerable: true,
+          get: function() {
+            var pairs = [];
+            var keys = Object.keys(memCookies);
+            for (var i = 0; i < keys.length; i++) {
+              pairs.push(keys[i] + '=' + memCookies[keys[i]]);
+            }
+            return pairs.join('; ');
+          },
+          set: function(val) {
+            var str = String(val || '');
+            var first = str.split(';')[0];
+            var eq = first.indexOf('=');
+            if (eq === -1) return;
+            var k = first.slice(0, eq).trim();
+            var v = first.slice(eq + 1).trim();
+            if (!k) return;
+            if (/;\\s*max-age\\s*=\\s*-?\\d+/i.test(str) && Number((str.match(/;\\s*max-age\\s*=\\s*(-?\\d+)/i) || [])[1]) <= 0) {
+              delete memCookies[k];
+            } else {
+              memCookies[k] = v;
+            }
+          }
+        });
+      } catch (_e2) {}
+    }
+
     function isProxyPath(urlStr) {
       if (!urlStr) return true;
       var s = String(urlStr);
@@ -453,6 +515,35 @@ function buildRuntimeShimScript(cfg: {
         this.ontimeout = null;
         this.onloadend = null;
 
+        var uploadListeners = {};
+        this.upload = {
+          onloadstart: null,
+          onprogress: null,
+          onload: null,
+          onerror: null,
+          onabort: null,
+          ontimeout: null,
+          onloadend: null,
+          addEventListener: function(type, fn) {
+            if (!uploadListeners[type]) uploadListeners[type] = [];
+            uploadListeners[type].push(fn);
+          },
+          removeEventListener: function(type, fn) {
+            if (uploadListeners[type]) uploadListeners[type] = uploadListeners[type].filter(function(f){ return f !== fn; });
+          }
+        };
+        function emitUpload(type, ev) {
+          var evt = ev || makeProgressEvent(type, 0, 0);
+          var handler = self.upload['on' + type];
+          if (typeof handler === 'function') {
+            try { handler.call(self.upload, evt); } catch (_e) {}
+          }
+          var list = (uploadListeners[type] || []).slice();
+          for (var i = 0; i < list.length; i++) {
+            try { list[i].call(self.upload, evt); } catch (_e) {}
+          }
+        }
+
         var listeners = {};
         this.addEventListener = function(type, fn) {
           if (!listeners[type]) listeners[type] = [];
@@ -636,6 +727,10 @@ function buildRuntimeShimScript(cfg: {
             .then(function(result){
               if (!result || _aborted || timedOut) return;
               clearTimer();
+              if (body != null) {
+                emitUpload('load', makeProgressEvent('load', 0, 0));
+                emitUpload('loadend', makeProgressEvent('loadend', 0, 0));
+              }
               var bytes = result.bytes;
               var contentType = _overrideMime || self.getResponseHeader('content-type') || 'application/octet-stream';
               var rt = self.responseType || '';

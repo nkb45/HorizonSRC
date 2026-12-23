@@ -7,6 +7,7 @@ import {
   RotateCw,
 } from 'lucide-react';
 import type { FormEvent } from 'react';
+import type { HeadlessEngineId, HeadlessStatusSnapshot } from '../core/headlessClient';
 import type { ProxyMode, SessionState } from '../core/types';
 import type { HomeWallpaper } from '../core/wallpapers';
 import { SettingsPopover } from './SettingsPopover';
@@ -32,6 +33,11 @@ interface AddressToolbarProps {
   onGoHome: () => void;
   onRotateKey: () => void;
   onClearCookies: () => void;
+  headlessStatus?: HeadlessStatusSnapshot | null;
+  headlessEngine?: HeadlessEngineId;
+  onHeadlessEngineChange?: (engine: HeadlessEngineId) => void;
+  headlessBlockMedia?: boolean;
+  onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
   wallpapers?: HomeWallpaper[];
   activeWallpaperId?: string;
   onSelectWallpaper?: (id: string) => void;
@@ -61,6 +67,11 @@ export function AddressToolbar({
   onGoHome,
   onRotateKey,
   onClearCookies,
+  headlessStatus,
+  headlessEngine = 'chromium',
+  onHeadlessEngineChange,
+  headlessBlockMedia,
+  onToggleHeadlessBlockMedia,
   wallpapers,
   activeWallpaperId,
   onSelectWallpaper,
@@ -70,14 +81,22 @@ export function AddressToolbar({
     onSubmitUrl(urlInput);
   };
 
+  const engineLabel =
+    headlessEngine === 'firefox'
+      ? 'Firefox'
+      : headlessEngine === 'webkit'
+        ? 'WebKit'
+        : 'Chromium';
   const sessionTitle =
-    mode === 'browser'
-      ? 'VBroser isolated encrypted session'
-      : session.status === 'ready'
-        ? 'HTML encrypted session — click to rotate key'
-        : session.status === 'error'
-          ? session.error || 'Connection error — click to retry'
-          : 'Connecting...';
+    mode === 'headless'
+      ? `Headless ${engineLabel} isolated session`
+      : mode === 'browser'
+        ? 'VBroser isolated encrypted session'
+        : session.status === 'ready'
+          ? 'HTML encrypted session — click to rotate key'
+          : session.status === 'error'
+            ? session.error || 'Connection error — click to retry'
+            : 'Connecting...';
 
   const urlBarFocusClass = 'focus-within:border-white/40 focus-within:bg-black/50';
 
@@ -200,6 +219,11 @@ export function AddressToolbar({
         canClearCookies={canClearCookies}
         onClearCookies={onClearCookies}
         onRotateKey={onRotateKey}
+        headlessStatus={headlessStatus}
+        headlessEngine={headlessEngine}
+        onHeadlessEngineChange={onHeadlessEngineChange}
+        headlessBlockMedia={headlessBlockMedia}
+        onToggleHeadlessBlockMedia={onToggleHeadlessBlockMedia}
         wallpapers={wallpapers}
         activeWallpaperId={activeWallpaperId}
         onSelectWallpaper={onSelectWallpaper}

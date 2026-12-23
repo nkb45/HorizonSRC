@@ -50,6 +50,15 @@ export type TabsAction =
   | { type: 'RESET_TAB_HOME'; id: string }
   | { type: 'CLEAR_TAB_ERROR'; id: string }
   | { type: 'SET_TAB_ERROR'; id: string; error: string }
+  | {
+      type: 'SET_EXTERNAL_TAB_STATE';
+      id: string;
+      title?: string;
+      displayUrl?: string;
+      isLoading?: boolean;
+      error?: string | null;
+      pushHistory?: boolean;
+    }
   | { type: 'RESTORE_SAVED_TABS'; saved: PersistedTabItem[] };
 
 export function createEmptyTab(id: string, title: string = 'New Tab'): BrowserTab {
@@ -229,6 +238,43 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
         tabs: state.tabs.map((t) =>
           t.id === action.id ? { ...t, isLoading: false, error: action.error } : t
         ),
+      };
+    }
+
+    case 'SET_EXTERNAL_TAB_STATE': {
+      return {
+        ...state,
+        tabs: state.tabs.map((t) => {
+          if (t.id !== action.id) return t;
+          const nextUrl = action.displayUrl || t.currentUrl;
+          let nextStack = t.historyStack;
+          let nextIdx = t.historyIndex;
+          if (action.pushHistory && nextUrl && t.historyStack[t.historyIndex] !== nextUrl) {
+            if (t.historyIndex > 0 && t.historyStack[t.historyIndex - 1] === nextUrl) {
+              nextIdx = t.historyIndex - 1;
+            } else if (
+              t.historyIndex >= 0 &&
+              t.historyIndex < t.historyStack.length - 1 &&
+              t.historyStack[t.historyIndex + 1] === nextUrl
+            ) {
+              nextIdx = t.historyIndex + 1;
+            } else {
+              const truncated = t.historyStack.slice(0, t.historyIndex + 1);
+              nextStack = [...truncated, nextUrl];
+              nextIdx = nextStack.length - 1;
+            }
+          }
+          return {
+            ...t,
+            title: action.title ?? t.title,
+            urlInput: nextUrl || t.urlInput,
+            currentUrl: nextUrl,
+            isLoading: action.isLoading ?? t.isLoading,
+            error: action.error !== undefined ? action.error : t.error,
+            historyStack: nextStack,
+            historyIndex: nextIdx,
+          };
+        }),
       };
     }
 
@@ -729,6 +775,22 @@ export function useHorizonBrowser() {
     dispatch({ type: 'SET_TAB_ERROR', id: tabId, error });
   }, []);
 
+  const applyExternalTabState = useCallback(
+    (
+      tabId: string,
+      patch: {
+        title?: string;
+        displayUrl?: string;
+        isLoading?: boolean;
+        error?: string | null;
+        pushHistory?: boolean;
+      }
+    ) => {
+      dispatch({ type: 'SET_EXTERNAL_TAB_STATE', id: tabId, ...patch });
+    },
+    []
+  );
+
   const clearTabLoading = useCallback((tabId: string) => {
     dispatch({ type: 'CLEAR_TAB_LOADING', id: tabId });
   }, []);
@@ -759,6 +821,7 @@ export function useHorizonBrowser() {
     applyExternalPageLoaded,
     applyExternalUrlUpdate,
     applyExternalTabError,
+    applyExternalTabState,
     clearTabLoading,
     clearTabError,
     resetTabHome,

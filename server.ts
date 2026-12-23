@@ -8,9 +8,12 @@ import { BookmarksRepository } from './server/db/bookmarksRepo.ts';
 import { getDatabase } from './server/db/database.ts';
 import { HistoryRepository } from './server/db/historyRepo.ts';
 import { TabsRepository } from './server/db/tabsRepo.ts';
+import { attachHeadlessWebSocket } from './server/headless/headlessWsServer.ts';
+import { registerHeadlessShutdownHooks } from './server/headless/headlessManager.ts';
 import { attachWebSocketProxy } from './server/proxy/wsProxyService.ts';
 import { createBrowserProxyRouter } from './server/routes/browserProxyRoutes.ts';
 import { createCryptoRouter } from './server/routes/cryptoRoutes.ts';
+import { createHeadlessRouter } from './server/routes/headlessRoutes.ts';
 import { createProxyRouter } from './server/routes/proxyRoutes.ts';
 import { createStateRouter } from './server/routes/stateRoutes.ts';
 import { logger } from './server/utils/logger.ts';
@@ -40,6 +43,7 @@ export async function createHorizonServer() {
   const tabsRepo = new TabsRepository(db);
 
   app.use('/api/crypto', createCryptoRouter());
+  app.use('/', createHeadlessRouter());
   app.use('/api', createStateRouter({ bookmarksRepo, historyRepo, tabsRepo }));
   app.use('/', createBrowserProxyRouter());
   app.use('/', createProxyRouter(historyRepo));
@@ -71,6 +75,8 @@ if (isMainModule) {
     .then((app) => {
       const server = http.createServer(app);
       attachWebSocketProxy(server);
+      attachHeadlessWebSocket(server);
+      registerHeadlessShutdownHooks();
       server.listen(config.port, '0.0.0.0', () => {
         logger.info('server.started', {
           port: config.port,

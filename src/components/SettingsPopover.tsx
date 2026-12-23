@@ -1,6 +1,7 @@
-import { Check, Cookie, Image, KeyRound, Settings, Trash2 } from 'lucide-react';
+import { Check, Cookie, Film, Image, KeyRound, Settings, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { HeadlessEngineId, HeadlessStatusSnapshot } from '../core/headlessClient';
 import type { HomeWallpaper } from '../core/wallpapers';
 import type { AppMode } from './TabStrip';
 
@@ -11,6 +12,11 @@ interface SettingsPopoverProps {
   canClearCookies?: boolean;
   onClearCookies?: () => void;
   onRotateKey?: () => void;
+  headlessStatus?: HeadlessStatusSnapshot | null;
+  headlessEngine?: HeadlessEngineId;
+  onHeadlessEngineChange?: (engine: HeadlessEngineId) => void;
+  headlessBlockMedia?: boolean;
+  onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
   wallpapers?: HomeWallpaper[];
   activeWallpaperId?: string;
   onSelectWallpaper?: (id: string) => void;
@@ -23,6 +29,11 @@ export function SettingsPopover({
   canClearCookies = false,
   onClearCookies,
   onRotateKey,
+  headlessStatus = null,
+  headlessEngine = 'chromium',
+  onHeadlessEngineChange,
+  headlessBlockMedia = true,
+  onToggleHeadlessBlockMedia,
   wallpapers = [],
   activeWallpaperId,
   onSelectWallpaper,
@@ -86,7 +97,7 @@ export function SettingsPopover({
               Mode
             </div>
             <div
-              className="grid grid-cols-2 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
+              className="grid grid-cols-3 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
               role="group"
               aria-label="Proxy mode"
             >
@@ -94,11 +105,8 @@ export function SettingsPopover({
                 type="button"
                 role="menuitemradio"
                 aria-checked={mode === 'browser'}
-                onClick={() => {
-                  onModeChange('browser');
-                  setOpen(false);
-                }}
-                className={`cursor-pointer rounded-[2px] px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                onClick={() => onModeChange('browser')}
+                className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                   mode === 'browser'
                     ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
                     : 'text-white/60 hover:text-white'
@@ -109,12 +117,22 @@ export function SettingsPopover({
               <button
                 type="button"
                 role="menuitemradio"
+                aria-checked={mode === 'headless'}
+                onClick={() => onModeChange('headless')}
+                className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                  mode === 'headless'
+                    ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                    : 'text-white/60 hover:text-white'
+                }`}
+              >
+                Headless
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
                 aria-checked={mode === 'html'}
-                onClick={() => {
-                  onModeChange('html');
-                  setOpen(false);
-                }}
-                className={`cursor-pointer rounded-[2px] px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                onClick={() => onModeChange('html')}
+                className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                   mode === 'html'
                     ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
                     : 'text-white/60 hover:text-white'
@@ -123,6 +141,65 @@ export function SettingsPopover({
                 HTML
               </button>
             </div>
+
+            {mode === 'headless' && headlessStatus && !headlessStatus.available && (
+              <p className="mt-2 rounded-[3px] border border-white/[0.12] bg-white/[0.06] px-2 py-1.5 text-[10.5px] leading-snug text-white/75">
+                {headlessStatus.unavailableReason || 'Headless browser is unavailable.'}
+              </p>
+            )}
+
+            {mode === 'headless' && onHeadlessEngineChange && (
+              <div className="mt-3 border-t border-white/[0.10] pt-2.5">
+                <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium tracking-wider text-white/50 uppercase">
+                  <span>Engine</span>
+                  <span className="text-[9.5px] normal-case tracking-normal text-white/40">
+                    1 active
+                  </span>
+                </div>
+                <div
+                  className="grid grid-cols-3 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
+                  role="group"
+                  aria-label="Headless browser engine"
+                >
+                  {(
+                    headlessStatus?.engines ?? [
+                      { id: 'chromium' as const, label: 'Chromium', available: true, running: false, streamingMode: 'cdp' as const, unavailableReason: null },
+                      { id: 'firefox' as const, label: 'Firefox', available: false, running: false, streamingMode: 'polling' as const, unavailableReason: 'Not installed' },
+                      { id: 'webkit' as const, label: 'WebKit', available: false, running: false, streamingMode: 'polling' as const, unavailableReason: 'Not installed' },
+                    ]
+                  ).map((eng) => {
+                    const isSelected = headlessEngine === eng.id;
+                    return (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        disabled={!eng.available}
+                        title={
+                          eng.available
+                            ? `${eng.label} (${eng.streamingMode === 'cdp' ? 'CDP live' : 'Screenshot polling'})`
+                            : eng.unavailableReason || `${eng.label} unavailable`
+                        }
+                        onClick={() => onHeadlessEngineChange(eng.id)}
+                        className={`cursor-pointer rounded-[2px] px-1 py-1.5 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-35 ${
+                          isSelected
+                            ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                            : 'text-white/60 hover:text-white'
+                        }`}
+                      >
+                        {eng.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {headlessStatus?.engines.some((e) => !e.available) && (
+                  <p className="mt-1.5 text-[10px] leading-snug text-white/45">
+                    Uninstalled engines are disabled. Switching closes the current engine.
+                  </p>
+                )}
+              </div>
+            )}
 
             {wallpapers.length > 0 && onSelectWallpaper && (
               <div className="mt-3 border-t border-white/[0.10] pt-2.5">
@@ -183,27 +260,46 @@ export function SettingsPopover({
               </div>
             )}
 
-            {mode === 'browser' && onClearCookies && (
-              <div className="mt-3 border-t border-white/[0.10] pt-2.5">
-                <div className="mb-1.5 flex items-center justify-between text-[11px] text-white/65">
-                  <span className="flex items-center gap-1.5">
-                    <Cookie className="h-3 w-3" aria-hidden="true" />
-                    Cookies
-                  </span>
-                  <span className="font-mono tabular-nums text-white/85">{cookieCount}</span>
+            {(mode === 'browser' || mode === 'headless') && onClearCookies && (
+              <div className="mt-3 space-y-2 border-t border-white/[0.10] pt-2.5">
+                {mode === 'headless' && onToggleHeadlessBlockMedia && (
+                  <button
+                    type="button"
+                    aria-pressed={headlessBlockMedia}
+                    onClick={() => onToggleHeadlessBlockMedia(!headlessBlockMedia)}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-[3px] bg-white/[0.06] px-2.5 py-1.5 text-[11px] text-white/80 ring-1 ring-white/[0.10] transition-colors hover:bg-white/[0.12] hover:text-white"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Film className="h-3 w-3" aria-hidden="true" />
+                      Block heavy media
+                    </span>
+                    <span className="font-mono text-[10px] text-white/70">
+                      {headlessBlockMedia ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                )}
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-white/65">
+                    <span className="flex items-center gap-1.5">
+                      <Cookie className="h-3 w-3" aria-hidden="true" />
+                      Cookies
+                    </span>
+                    <span className="font-mono tabular-nums text-white/85">{cookieCount}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canClearCookies}
+                    onClick={() => {
+                      onClearCookies();
+                      setOpen(false);
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-[3px] bg-white/[0.08] px-2.5 py-1.5 text-xs text-white/85 ring-1 ring-white/[0.10] transition-colors hover:bg-white/[0.14] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    Clear cookies
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={!canClearCookies}
-                  onClick={() => {
-                    onClearCookies();
-                    setOpen(false);
-                  }}
-                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-[3px] bg-white/[0.08] px-2.5 py-1.5 text-xs text-white/85 ring-1 ring-white/[0.10] transition-colors hover:bg-white/[0.14] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
-                >
-                  <Trash2 className="h-3 w-3" aria-hidden="true" />
-                  Clear cookies
-                </button>
               </div>
             )}
 

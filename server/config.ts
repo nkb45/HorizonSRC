@@ -25,6 +25,20 @@ export interface AppConfig {
   jsRewriteMaxBytes: number;
   allowedPorts: Set<number>;
   proxySecretKey: string | undefined;
+  headlessEnabled: boolean;
+  headlessDefaultEngine: 'chromium' | 'firefox' | 'webkit';
+  headlessExecutablePath: string | undefined;
+  headlessFirefoxExecutablePath: string | undefined;
+  headlessWebkitExecutablePath: string | undefined;
+  headlessNoSandbox: boolean;
+  headlessMaxSessions: number;
+  headlessMaxTabsPerSession: number;
+  headlessIdleTtlMs: number;
+  headlessSessionTtlMs: number;
+  headlessNavTimeoutMs: number;
+  headlessMemoryLimitMb: number;
+  headlessBlockHeavyMedia: boolean;
+  headlessScreencastQuality: number;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -32,6 +46,14 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw === '') return fallback;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  return fallback;
 }
 
 function parseAllowedPorts(raw: string | undefined): Set<number> {
@@ -43,9 +65,16 @@ function parseAllowedPorts(raw: string | undefined): Set<number> {
   return ports.length > 0 ? new Set(ports) : new Set([80, 443]);
 }
 
+function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'firefox' | 'webkit' {
+  const lower = (raw || '').trim().toLowerCase();
+  if (lower === 'firefox' || lower === 'webkit') return lower;
+  return 'chromium';
+}
+
 export function loadConfig(): AppConfig {
   const nodeEnv = process.env.NODE_ENV || 'development';
   const rawDbPath = process.env.SQLITE_PATH || './data/horizonsrc.db';
+  const quality = parsePositiveInt(process.env.HEADLESS_SCREENCAST_QUALITY, 68);
 
   return {
     port: parsePositiveInt(process.env.PORT, 3000),
@@ -69,6 +98,20 @@ export function loadConfig(): AppConfig {
     jsRewriteMaxBytes: parsePositiveInt(process.env.JS_REWRITE_MAX_BYTES, 1536 * 1024),
     allowedPorts: parseAllowedPorts(process.env.ALLOWED_PORTS),
     proxySecretKey: process.env.PROXY_SECRET_KEY,
+    headlessEnabled: parseBoolean(process.env.HEADLESS_ENABLED, true),
+    headlessDefaultEngine: parseHeadlessEngine(process.env.HEADLESS_DEFAULT_ENGINE),
+    headlessExecutablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim() || undefined,
+    headlessFirefoxExecutablePath: process.env.PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH?.trim() || undefined,
+    headlessWebkitExecutablePath: process.env.PLAYWRIGHT_WEBKIT_EXECUTABLE_PATH?.trim() || undefined,
+    headlessNoSandbox: parseBoolean(process.env.HEADLESS_NO_SANDBOX, false),
+    headlessMaxSessions: parsePositiveInt(process.env.HEADLESS_MAX_SESSIONS, 3),
+    headlessMaxTabsPerSession: parsePositiveInt(process.env.HEADLESS_MAX_TABS_PER_SESSION, 4),
+    headlessIdleTtlMs: parsePositiveInt(process.env.HEADLESS_IDLE_TTL_MS, 5 * 60 * 1000),
+    headlessSessionTtlMs: parsePositiveInt(process.env.HEADLESS_SESSION_TTL_MS, 20 * 60 * 1000),
+    headlessNavTimeoutMs: parsePositiveInt(process.env.HEADLESS_NAV_TIMEOUT_MS, 25_000),
+    headlessMemoryLimitMb: parsePositiveInt(process.env.HEADLESS_MEMORY_LIMIT_MB, 1400),
+    headlessBlockHeavyMedia: parseBoolean(process.env.HEADLESS_BLOCK_HEAVY_MEDIA, false),
+    headlessScreencastQuality: Math.min(90, Math.max(30, quality)),
   };
 }
 

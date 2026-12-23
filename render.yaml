@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: horizonsrc
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # NOTE: Render Free tier provides 512 MB RAM / 0.1 vCPU and spins down after 15 min idle.
+    # That is enough for HTML & VBrowser modes, but NOT sufficient for reliable Headless Chromium.
+    # For stable Headless Browser usage, choose a paid plan with 2 GB–4 GB RAM (e.g. standard / pro).
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: REQUIRE_HTTPS
+        value: "true"
+      - key: HEADLESS_ENABLED
+        value: "true"
+      # Default engine: chromium | firefox | webkit (strictly 1 engine runs at a time)
+      # To install Firefox/WebKit in Render Docker, pass build arg PLAYWRIGHT_BROWSERS="chromium firefox webkit"
+      - key: HEADLESS_DEFAULT_ENGINE
+        value: chromium
+      # Keep Chromium sandbox enabled by default.
+      # Only set to "true" if your host container lacks unprivileged user namespaces and Chromium fails to launch.
+      - key: HEADLESS_NO_SANDBOX
+        value: "false"
+      - key: HEADLESS_MAX_SESSIONS
+        value: "1"
+      - key: HEADLESS_MAX_TABS_PER_SESSION
+        value: "2"
+      - key: HEADLESS_IDLE_TTL_MS
+        value: "300000"
+      - key: HEADLESS_SESSION_TTL_MS
+        value: "1800000"
+      - key: HEADLESS_NAV_TIMEOUT_MS
+        value: "25000"
+      - key: HEADLESS_MEMORY_LIMIT_MB
+        value: "1400"
+      - key: HEADLESS_BLOCK_HEAVY_MEDIA
+        value: "true"
+      - key: HEADLESS_SCREENCAST_QUALITY
+        value: "62"

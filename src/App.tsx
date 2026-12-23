@@ -10,6 +10,21 @@ import {
   getBrowserSessionInfo,
   requestEncryptedBrowserUrl,
 } from './core/browserProxyClient';
+import {
+  clearHeadlessCookies,
+  closeHeadlessTab,
+  createHeadlessSession,
+  createHeadlessTab,
+  destroyHeadlessSession,
+  destroyHeadlessSessionBeacon,
+  getHeadlessStatus,
+  type HeadlessEngineId,
+  type HeadlessStatusSnapshot,
+  type HeadlessTabSnapshot,
+  navigateHeadlessTab,
+  performHeadlessAction,
+  setHeadlessBlockMedia,
+} from './core/headlessClient';
 import type { ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
 import {
@@ -66,6 +81,93 @@ export default function App() {
     if (info) setVCookieCount(info.cookieCount);
   }, []);
 
+  // Independent Headless session (strictly 1 browser engine active at a time)
+  const [hSessionId, setHSessionId] = useState<string | null>(null);
+  const [hEngine, setHEngine] = useState<HeadlessEngineId>('chromium');
+  const [hCookieCount, setHCookieCount] = useState<number>(0);
+  const [hBlockMedia, setHBlockMedia] = useState<boolean>(true);
+  const [hStatus, setHStatus] = useState<HeadlessStatusSnapshot | null>(null);
+  const [hInitializing, setHInitializing] = useState<boolean>(false);
+  const [hError, setHError] = useState<string | null>(null);
+  const [headlessTabMap, setHeadlessTabMap] = useState<Record<string, string>>({});
+  const [headlessNavHistory, setHeadlessNavHistory] = useState<
+    Record<string, { canGoBack: boolean; canGoForward: boolean }>
+  >({});
+
+  const hSessionIdRef = useRef<string | null>(null);
+  hSessionIdRef.current = hSessionId;
+  const hEngineRef = useRef<HeadlessEngineId>('chromium');
+  hEngineRef.current = hEngine;
+  const headlessTabMapRef = useRef<Record<string, string>>({});
+  headlessTabMapRef.current = headlessTabMap;
+
+  useEffect(() => {
+    void getHeadlessStatus().then((status) => {
+      if (status) {
+        setHStatus(status);
+        setHBlockMedia(status.blockHeavyMediaDefault);
+        const preferred = status.engines.find((e) => e.id === status.defaultEngine && e.available)
+          ?? status.engines.find((e) => e.available);
+        if (preferred) {
+          hEngineRef.current = preferred.id;
+          setHEngine(preferred.id);
+        }
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (hSessionIdRef.current) {
+        destroyHeadlessSessionBeacon(hSessionIdRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  const ensureHeadlessSession = useCallback(
+    async (requestedEngine?: HeadlessEngineId, replaceActive = false) => {
+      const targetEngine = requestedEngine ?? hEngineRef.current;
+      if (hSessionIdRef.current && !replaceActive && hEngineRef.current === targetEngine) {
+        return hSessionIdRef.current;
+      }
+      setHInitializing(true);
+      setHError(null);
+      try {
+        const created = await createHeadlessSession({
+          engine: targetEngine,
+          replaceActive,
+        });
+        hSessionIdRef.current = created.sessionId;
+        hEngineRef.current = created.engine;
+        setHSessionId(created.sessionId);
+        setHEngine(created.engine);
+        setHCookieCount(created.cookieCount);
+        setHBlockMedia(created.blockHeavyMedia);
+        void getHeadlessStatus().then((st) => st && setHStatus(st));
+        return created.sessionId;
+      } catch (err) {
+        setHError(err instanceof Error ? err.message : 'Headless browser unavailable.');
+        return null;
+      } finally {
+        setHInitializing(false);
+      }
+    },
+    []
+  );
+
+  const ensureHeadlessTabFor = useCallback(
+    async (sid: string, unifiedTabId: string): Promise<string> => {
+      const existing = headlessTabMapRef.current[unifiedTabId];
+      if (existing) return existing;
+      const created = await createHeadlessTab(sid, `hl-${unifiedTabId.replace(/[^a-zA-Z0-9_-]/g, '')}`);
+      setHeadlessTabMap((prev) => ({ ...prev, [unifiedTabId]: created.tabId }));
+      return created.tabId;
+    },
+    []
+  );
+
   const navigateUnified = useCallback(
     async (
       tabId: string,
@@ -91,6 +193,46 @@ export default function App() {
       const validation = normalizeAndValidateClientUrl(rawUrl);
       if (!validation.ok) {
         browser.applyExternalTabError(tabId, validation.reason);
+        return;
+      }
+
+      if (activeMode === 'headless') {
+        const hsid = await ensureHeadlessSession();
+        if (!hsid) {
+          browser.applyExternalTabError(tabId, 'Headless Chromium session unavailable.');
+          return;
+        }
+        try {
+          setHError(null);
+          const htabId = await ensureHeadlessTabFor(hsid, tabId);
+          // Mark tab immediately as active headless view while Chromium loads the page
+          browser.applyExternalNavigation(
+            tabId,
+            validation.normalizedUrl,
+            `headless:${htabId}`,
+            'headless',
+            {
+              pushHistory: options.pushHistory,
+              nextHistoryIndex: options.nextHistoryIndex,
+            }
+          );
+          const snap = await navigateHeadlessTab(hsid, htabId, validation.normalizedUrl);
+          setHeadlessNavHistory((prev) => ({
+            ...prev,
+            [tabId]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
+          }));
+          browser.applyExternalTabState(tabId, {
+            title: snap.title || snap.url,
+            displayUrl: snap.url || validation.normalizedUrl,
+            isLoading: snap.isLoading,
+            error: snap.error,
+          });
+        } catch (err) {
+          browser.applyExternalTabError(
+            tabId,
+            err instanceof Error ? err.message : 'Headless navigation failed.'
+          );
+        }
         return;
       }
 
@@ -121,7 +263,7 @@ export default function App() {
         );
       }
     },
-    [browser, initVBrowserSession, mode]
+    [browser, ensureHeadlessSession, ensureHeadlessTabFor, initVBrowserSession, mode]
   );
 
   const navigateUnifiedRef = useRef(navigateUnified);
@@ -203,6 +345,9 @@ export default function App() {
   const handleModeChange = useCallback(
     (nextMode: ProxyMode) => {
       setMode(nextMode);
+      if (nextMode === 'headless') {
+        void getHeadlessStatus().then((st) => st && setHStatus(st));
+      }
       if (activeTab.currentUrl && activeTab.proxyMode !== nextMode) {
         void navigateUnified(activeTab.id, activeTab.currentUrl, {
           targetMode: nextMode,
@@ -214,7 +359,40 @@ export default function App() {
     [activeTab.currentUrl, activeTab.id, activeTab.proxyMode, navigateUnified]
   );
 
+  const runHeadlessHistoryAction = useCallback(
+    async (tabId: string, action: 'back' | 'forward' | 'reload') => {
+      const hsid = hSessionIdRef.current;
+      const htabId = headlessTabMapRef.current[tabId];
+      if (!hsid || !htabId) return;
+      browser.applyExternalTabState(tabId, { isLoading: true, error: null });
+      try {
+        const snap = await performHeadlessAction(hsid, htabId, action);
+        setHeadlessNavHistory((prev) => ({
+          ...prev,
+          [tabId]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
+        }));
+        browser.applyExternalTabState(tabId, {
+          title: snap.title || snap.url,
+          displayUrl: snap.url,
+          isLoading: snap.isLoading,
+          error: snap.error,
+          pushHistory: action !== 'reload',
+        });
+      } catch (err) {
+        browser.applyExternalTabError(
+          tabId,
+          err instanceof Error ? err.message : 'Action failed.'
+        );
+      }
+    },
+    [browser]
+  );
+
   const handleGoBack = useCallback(() => {
+    if (activeTab.proxyMode === 'headless') {
+      void runHeadlessHistoryAction(activeTab.id, 'back');
+      return;
+    }
     if (activeTab.historyIndex <= 0) return;
     const nextIdx = activeTab.historyIndex - 1;
     const targetUrl = activeTab.historyStack[nextIdx];
@@ -224,9 +402,13 @@ export default function App() {
       pushHistory: false,
       nextHistoryIndex: nextIdx,
     });
-  }, [activeTab, mode, navigateUnified]);
+  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleGoForward = useCallback(() => {
+    if (activeTab.proxyMode === 'headless') {
+      void runHeadlessHistoryAction(activeTab.id, 'forward');
+      return;
+    }
     if (
       activeTab.historyIndex < 0 ||
       activeTab.historyIndex >= activeTab.historyStack.length - 1
@@ -241,23 +423,174 @@ export default function App() {
       pushHistory: false,
       nextHistoryIndex: nextIdx,
     });
-  }, [activeTab, mode, navigateUnified]);
+  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleReload = useCallback(() => {
     if (!activeTab.currentUrl) return;
+    if (activeTab.proxyMode === 'headless') {
+      void runHeadlessHistoryAction(activeTab.id, 'reload');
+      return;
+    }
     const targetMode = activeTab.proxyMode ?? mode;
     void navigateUnified(activeTab.id, activeTab.currentUrl, {
       targetMode,
       pushHistory: false,
       cacheBuster: Date.now(),
     });
-  }, [activeTab, mode, navigateUnified]);
+  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      const hsid = hSessionIdRef.current;
+      const htabId = headlessTabMapRef.current[tabId];
+      if (hsid && htabId) {
+        void closeHeadlessTab(hsid, htabId);
+        setHeadlessTabMap((prev) => {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+        setHeadlessNavHistory((prev) => {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+      }
+      browser.closeTab(tabId);
+    },
+    [browser]
+  );
+
+  const handleGoHome = useCallback(() => {
+    const hsid = hSessionIdRef.current;
+    const htabId = headlessTabMapRef.current[activeTab.id];
+    if (hsid && htabId) {
+      void closeHeadlessTab(hsid, htabId);
+      setHeadlessTabMap((prev) => {
+        const next = { ...prev };
+        delete next[activeTab.id];
+        return next;
+      });
+      setHeadlessNavHistory((prev) => {
+        const next = { ...prev };
+        delete next[activeTab.id];
+        return next;
+      });
+    }
+    browser.resetTabHome(activeTab.id);
+  }, [activeTab.id, browser]);
 
   const handleClearCookies = useCallback(async () => {
+    if (mode === 'headless') {
+      if (!hSessionId) return;
+      const ok = await clearHeadlessCookies(hSessionId);
+      if (ok) setHCookieCount(0);
+      return;
+    }
     if (!vSessionId) return;
     const ok = await clearBrowserSessionCookies(vSessionId);
     if (ok) setVCookieCount(0);
-  }, [vSessionId]);
+  }, [hSessionId, mode, vSessionId]);
+
+  const handleHeadlessEngineChange = useCallback(
+    async (nextEngine: HeadlessEngineId) => {
+      if (nextEngine === hEngineRef.current) return;
+      const prevSid = hSessionIdRef.current;
+      const reopenUrl =
+        activeTab.proxyMode === 'headless' && activeTab.currentUrl
+          ? activeTab.currentUrl
+          : null;
+
+      // Clear local tab mappings and close the previous engine strictly before launching the next one
+      setHeadlessTabMap({});
+      setHeadlessNavHistory({});
+      headlessTabMapRef.current = {};
+      hSessionIdRef.current = null;
+      setHSessionId(null);
+      setHCookieCount(0);
+      hEngineRef.current = nextEngine;
+      setHEngine(nextEngine);
+
+      if (prevSid) {
+        await destroyHeadlessSession(prevSid);
+      }
+      void getHeadlessStatus().then((st) => st && setHStatus(st));
+
+      if (reopenUrl) {
+        const nextSid = await ensureHeadlessSession(nextEngine, true);
+        if (!nextSid) return;
+        try {
+          const htabId = await ensureHeadlessTabFor(nextSid, activeTab.id);
+          browser.applyExternalNavigation(
+            activeTab.id,
+            reopenUrl,
+            `headless:${htabId}`,
+            'headless',
+            { pushHistory: false }
+          );
+          const snap = await navigateHeadlessTab(nextSid, htabId, reopenUrl);
+          setHeadlessNavHistory((prev) => ({
+            ...prev,
+            [activeTab.id]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
+          }));
+          browser.applyExternalTabState(activeTab.id, {
+            title: snap.title || snap.url,
+            displayUrl: snap.url || reopenUrl,
+            isLoading: snap.isLoading,
+            error: snap.error,
+          });
+        } catch (err) {
+          browser.applyExternalTabError(
+            activeTab.id,
+            err instanceof Error ? err.message : 'Failed to reopen page on new engine.'
+          );
+        }
+      }
+    },
+    [activeTab.currentUrl, activeTab.id, activeTab.proxyMode, browser, ensureHeadlessSession, ensureHeadlessTabFor]
+  );
+
+  const handleToggleHeadlessBlockMedia = useCallback(async (enabled: boolean) => {
+    setHBlockMedia(enabled);
+    if (!hSessionIdRef.current) return;
+    try {
+      const next = await setHeadlessBlockMedia(hSessionIdRef.current, enabled);
+      setHBlockMedia(next);
+    } catch (err) {
+      setHError(err instanceof Error ? err.message : 'Failed to update media setting.');
+    }
+  }, []);
+
+  const handleHeadlessStateUpdate = useCallback(
+    (
+      unifiedTabId: string,
+      snap: HeadlessTabSnapshot,
+      cookieCount: number,
+      blockHeavyMedia: boolean
+    ) => {
+      setHCookieCount(cookieCount);
+      setHBlockMedia(blockHeavyMedia);
+      setHeadlessNavHistory((prev) => ({
+        ...prev,
+        [unifiedTabId]: { canGoBack: snap.canGoBack, canGoForward: snap.canGoForward },
+      }));
+      browser.applyExternalTabState(unifiedTabId, {
+        title: snap.title || snap.url,
+        displayUrl: snap.url,
+        isLoading: snap.isLoading,
+        error: snap.error,
+        pushHistory: true,
+      });
+    },
+    [browser]
+  );
+
+  const handleHeadlessError = useCallback(
+    (unifiedTabId: string, message: string) => {
+      browser.applyExternalTabError(unifiedTabId, message);
+    },
+    [browser]
+  );
 
   const handleUserSubmit = useCallback(
     (raw: string, overrideMode?: ProxyMode) => {
@@ -305,7 +638,7 @@ export default function App() {
         }
         if (key === 'w') {
           ev.preventDefault();
-          browser.closeTab(activeTab.id);
+          handleCloseTab(activeTab.id);
           return;
         }
         if (key === 'r' && activeTab.currentUrl) {
@@ -327,23 +660,32 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTab.currentUrl, activeTab.id, browser, handleReload]);
+  }, [activeTab.currentUrl, activeTab.id, browser, handleCloseTab, handleReload]);
 
   const handleDismissSessionError = useCallback(() => {
     if (mode === 'browser') {
       setVError(null);
+    } else if (mode === 'headless') {
+      setHError(null);
     } else {
       browser.triggerKeyExchange();
     }
   }, [browser, mode]);
 
-  const isReady = mode === 'html' ? browser.session.status === 'ready' : !vInitializing;
+  const isReady =
+    mode === 'html'
+      ? browser.session.status === 'ready'
+      : mode === 'headless'
+        ? !hInitializing
+        : !vInitializing;
   const sessionError =
     mode === 'html'
       ? browser.session.status === 'error'
         ? browser.session.error
         : null
-      : vError;
+      : mode === 'headless'
+        ? hError
+        : vError;
   const statusMessage =
     mode === 'html' && browser.session.status !== 'ready'
       ? browser.session.status === 'error'
@@ -351,7 +693,22 @@ export default function App() {
         : 'Connecting...'
       : mode === 'browser' && vInitializing
         ? 'Connecting...'
-        : null;
+        : mode === 'headless' && hInitializing
+          ? 'Launching Chromium...'
+          : null;
+  const activeCookieCount = mode === 'headless' ? hCookieCount : vCookieCount;
+  const activeCanClearCookies =
+    mode === 'headless'
+      ? Boolean(hSessionId && hCookieCount > 0)
+      : Boolean(vSessionId && vCookieCount > 0);
+  const effectiveCanGoBack =
+    activeTab.proxyMode === 'headless'
+      ? Boolean(headlessNavHistory[activeTab.id]?.canGoBack)
+      : browser.canGoBack;
+  const effectiveCanGoForward =
+    activeTab.proxyMode === 'headless'
+      ? Boolean(headlessNavHistory[activeTab.id]?.canGoForward)
+      : browser.canGoForward;
 
   const activeWallpaper =
     HOME_WALLPAPERS.find((item) => item.id === wallpaperId) ?? HOME_WALLPAPERS[0];
@@ -428,30 +785,35 @@ export default function App() {
           isHome={isHome}
           onSelectTab={handleSelectTab}
           onCreateTab={() => browser.createNewTab()}
-          onCloseTab={browser.closeTab}
+          onCloseTab={handleCloseTab}
         />
 
         <AddressToolbar
           urlInput={activeTab.urlInput}
           currentUrl={activeTab.currentUrl}
-          canGoBack={browser.canGoBack}
-          canGoForward={browser.canGoForward}
+          canGoBack={effectiveCanGoBack}
+          canGoForward={effectiveCanGoForward}
           isLoading={activeTab.isLoading}
           isReady={isReady}
           session={browser.session}
           mode={mode}
           isHome={isHome}
-          cookieCount={vCookieCount}
-          canClearCookies={Boolean(vSessionId && vCookieCount > 0)}
+          cookieCount={activeCookieCount}
+          canClearCookies={activeCanClearCookies}
           onModeChange={handleModeChange}
           onUrlInputChange={browser.setActiveUrlInput}
           onSubmitUrl={handleUserSubmit}
           onGoBack={handleGoBack}
           onGoForward={handleGoForward}
           onReload={handleReload}
-          onGoHome={() => browser.resetTabHome(activeTab.id)}
+          onGoHome={handleGoHome}
           onRotateKey={browser.triggerKeyExchange}
           onClearCookies={() => void handleClearCookies()}
+          headlessStatus={hStatus}
+          headlessEngine={hEngine}
+          onHeadlessEngineChange={(next) => void handleHeadlessEngineChange(next)}
+          headlessBlockMedia={hBlockMedia}
+          onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
           wallpapers={HOME_WALLPAPERS}
           activeWallpaperId={activeWallpaper.id}
           onSelectWallpaper={handleSelectWallpaper}
@@ -470,6 +832,12 @@ export default function App() {
             onIframeLoad={(tabId) => browser.clearTabLoading(tabId)}
             onDismissTabError={(tabId) => browser.clearTabError(tabId)}
             onDismissSessionError={handleDismissSessionError}
+            headlessSessionId={hSessionId}
+            headlessBlockMedia={hBlockMedia}
+            headlessTabMap={headlessTabMap}
+            onHeadlessStateUpdate={handleHeadlessStateUpdate}
+            onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
+            onHeadlessError={handleHeadlessError}
           />
         </div>
       </div>
