@@ -412,6 +412,7 @@ export default function App() {
 
       try {
         setVError(null);
+        browser.applyExternalTabState(tabId, { isLoading: true, error: null });
         const prepared = await requestEncryptedBrowserUrl(sid, validation.normalizedUrl, tabId);
         const src = options.cacheBuster
           ? `${prepared.proxySrc}&r=${options.cacheBuster}`
@@ -442,6 +443,8 @@ export default function App() {
   applyUrlUpdateRef.current = browser.applyExternalUrlUpdate;
   const applyTabErrorRef = useRef(browser.applyExternalTabError);
   applyTabErrorRef.current = browser.applyExternalTabError;
+  const applyTabStateRef = useRef(browser.applyExternalTabState);
+  applyTabStateRef.current = browser.applyExternalTabState;
 
   // Listen for VBroser iframe postMessages scoped to each unified tabId
   useEffect(() => {
@@ -451,6 +454,11 @@ export default function App() {
       if (typeof data.tabId !== 'string') return;
       if (!data.type.startsWith('HORIZON_BROWSER_')) return;
       if (!isSourceForTabRef.current(data.tabId, event.source)) return;
+
+      if (data.type === 'HORIZON_BROWSER_NAV_START') {
+        applyTabStateRef.current(data.tabId, { isLoading: true, error: null });
+        return;
+      }
 
       if (data.type === 'HORIZON_BROWSER_PAGE_LOADED') {
         const displayUrl = typeof data.displayUrl === 'string' ? data.displayUrl : '';
@@ -473,6 +481,7 @@ export default function App() {
         (data.type === 'HORIZON_BROWSER_NAV_REQUEST' || data.type === 'HORIZON_BROWSER_OPEN') &&
         typeof data.url === 'string'
       ) {
+        applyTabStateRef.current(data.tabId, { isLoading: true, error: null });
         void navigateUnifiedRef.current(data.tabId, data.url, {
           targetMode: 'browser',
           pushHistory: true,
@@ -1072,6 +1081,7 @@ export default function App() {
             headlessTabSessions={headlessTabSessions}
             headlessTabEngines={headlessTabEngines}
             onHeadlessStateUpdate={handleHeadlessStateUpdate}
+            onHeadlessNavStart={(tabId) => browser.applyExternalTabState(tabId, { isLoading: true, error: null })}
             onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
             onSwitchRenderMode={(nextMode) => {
               setHRenderMode(nextMode);

@@ -1,4 +1,4 @@
-import { AlertCircle, CornerDownLeft, Github, Lock, X } from 'lucide-react';
+import { AlertCircle, CornerDownLeft, Github, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import type { HeadlessRenderMode, HeadlessTabSnapshot } from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
@@ -33,6 +33,7 @@ interface ProxyViewportProps {
   ) => void;
   onToggleHeadlessBlockMedia?: (enabled: boolean) => void;
   onSwitchRenderMode?: (mode: HeadlessRenderMode) => void;
+  onHeadlessNavStart?: (unifiedTabId: string) => void;
   onHeadlessError?: (unifiedTabId: string, message: string) => void;
 }
 
@@ -60,6 +61,7 @@ export function ProxyViewport({
   onHeadlessStateUpdate,
   onToggleHeadlessBlockMedia,
   onSwitchRenderMode,
+  onHeadlessNavStart,
   onHeadlessError,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
@@ -140,7 +142,6 @@ export function ProxyViewport({
               onSubmit={handleHomeSubmit}
               className={`mt-6 flex h-12.5 w-full items-center rounded-xl border border-white/24 bg-neutral-950/38 px-3.5 shadow-[0_14px_44px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl backdrop-saturate-150 transition-all ${homeFocusClass}`}
             >
-              <Lock className="h-4 w-4 shrink-0 text-white/85" aria-hidden="true" />
               <label htmlFor="horizon-home-url-input" className="sr-only">
                 Search or enter URL
               </label>
@@ -160,7 +161,7 @@ export function ProxyViewport({
                 placeholder="Search or URL"
                 autoComplete="off"
                 spellCheck={false}
-                className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/68 focus:outline-none"
+                className="h-full min-w-0 flex-1 bg-transparent px-1 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/68 focus:outline-none"
               />
               <button
                 type="submit"
@@ -257,6 +258,7 @@ export function ProxyViewport({
                 }
                 onToggleBlockMedia={(enabled) => onToggleHeadlessBlockMedia?.(enabled)}
                 onSwitchRenderMode={onSwitchRenderMode}
+                onNavStart={() => onHeadlessNavStart?.(tab.id)}
                 onError={(msg) => onHeadlessError?.(tab.id, msg)}
               />
             );

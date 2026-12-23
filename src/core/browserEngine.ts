@@ -523,12 +523,22 @@ export function useHorizonBrowser() {
         return;
       }
 
+      if (data.type === 'HORIZON_PROXY_NAV_START' && typeof data.tabId === 'string') {
+        const expectedFrame = iframeMapRef.current.get(data.tabId);
+        if (!expectedFrame || event.source !== expectedFrame.contentWindow) {
+          return;
+        }
+        dispatch({ type: 'SET_EXTERNAL_TAB_STATE', id: data.tabId, isLoading: true, error: null });
+        return;
+      }
+
       if (data.type === 'HORIZON_PROXY_NAV_REQUEST' && typeof data.tabId === 'string') {
         const expectedFrame = iframeMapRef.current.get(data.tabId);
         if (!expectedFrame || event.source !== expectedFrame.contentWindow) {
           return;
         }
         if (typeof data.url === 'string' && navigateTabRef.current) {
+          dispatch({ type: 'SET_EXTERNAL_TAB_STATE', id: data.tabId, isLoading: true, error: null });
           void navigateTabRef.current(data.tabId, data.url, { pushHistory: true });
         }
         return;

@@ -336,7 +336,21 @@ export function rewriteHtmlDocument(
     `try{var abs=new URL(raw,cfg.baseUrl).toString();` +
     `if(/^https?:\\/\\//i.test(abs)){window.parent.postMessage({type:'HORIZON_PROXY_NAV_REQUEST',tabId:cfg.tabId,url:abs},'*');}` +
     `}catch(_e){}` +
-    `},true);}catch(e){}})();</script>`;
+    `},true);` +
+    `document.addEventListener('click',function(ev){` +
+    `if(ev.defaultPrevented||ev.button!==0||ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey)return;` +
+    `var el=ev.target&&ev.target.closest?ev.target.closest('a[href],area[href]'):null;` +
+    `if(!el||el.hasAttribute('download'))return;` +
+    `var tgt=(el.getAttribute('target')||'').toLowerCase();if(tgt&&tgt!=='_self')return;` +
+    `var raw=el.getAttribute('href')||'';` +
+    `if(raw.indexOf('/proxy?')===0){window.parent.postMessage({type:'HORIZON_PROXY_NAV_START',tabId:cfg.tabId},'*');}` +
+    `},false);` +
+    `document.addEventListener('submit',function(ev){` +
+    `if(ev.defaultPrevented)return;` +
+    `var f=ev.target;if(!f||!f.getAttribute)return;` +
+    `var act=f.getAttribute('action')||'';` +
+    `if(act.indexOf('/proxy')===0){window.parent.postMessage({type:'HORIZON_PROXY_NAV_START',tabId:cfg.tabId},'*');}` +
+    `},false);}catch(e){}})();</script>`;
 
   if (headEl) {
     $(headEl).prepend(dynamicLinkGuardScript);

@@ -1252,6 +1252,29 @@ function buildRuntimeShimScript(cfg: {
       }
     }, true);
 
+    // Notify parent immediately when rewritten /browser/page links or forms begin navigating
+    document.addEventListener('click', function(ev) {
+      if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var el = ev.target && ev.target.closest ? ev.target.closest('a[href],area[href]') : null;
+      if (!el || el.hasAttribute('download')) return;
+      var target = (el.getAttribute('target') || '').toLowerCase();
+      if (target && target !== '_self') return;
+      var raw = el.getAttribute('href') || '';
+      if (raw.indexOf('/browser/page?') === 0 || raw.indexOf(ORIGIN + '/browser/page?') === 0) {
+        postParent({ type: 'HORIZON_BROWSER_NAV_START', tabId: CFG.tabId });
+      }
+    }, false);
+    document.addEventListener('submit', function(ev) {
+      if (ev.defaultPrevented) return;
+      var form = ev.target;
+      if (!form || !form.getAttribute) return;
+      var submitter = ev.submitter;
+      var action = (submitter && submitter.getAttribute && submitter.getAttribute('formaction')) || form.getAttribute('action') || '';
+      if (action.indexOf('/browser/form') === 0 || action.indexOf(ORIGIN + '/browser/form') === 0 || action.indexOf('/browser/page') === 0 || action.indexOf(ORIGIN + '/browser/page') === 0) {
+        postParent({ type: 'HORIZON_BROWSER_NAV_START', tabId: CFG.tabId });
+      }
+    }, false);
+
     // 11. Safely track SPA history.pushState / replaceState / hashchange without opaque-origin crashes
     if (window.history) {
       var wrapHistory = function(name) {

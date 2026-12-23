@@ -27,6 +27,7 @@ interface HeadlessDomViewportProps {
   ) => void;
   onToggleBlockMedia: (enabled: boolean) => void;
   onSwitchRenderMode?: (mode: HeadlessRenderMode) => void;
+  onNavStart?: () => void;
   onError: (message: string) => void;
 }
 
@@ -92,6 +93,7 @@ export function HeadlessDomViewport({
   onStateUpdate,
   onToggleBlockMedia,
   onSwitchRenderMode,
+  onNavStart,
   onError,
 }: HeadlessDomViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -117,6 +119,8 @@ export function HeadlessDomViewport({
   onErrorRef.current = onError;
   const onSwitchRenderModeRef = useRef(onSwitchRenderMode);
   onSwitchRenderModeRef.current = onSwitchRenderMode;
+  const onNavStartRef = useRef(onNavStart);
+  onNavStartRef.current = onNavStart;
 
   const sendCommand = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -324,6 +328,20 @@ export function HeadlessDomViewport({
           // Prevent iframe from navigating or submitting directly — always execute on real headless page
           if (anchor || submitBtn) {
             ev.preventDefault();
+          }
+          if (
+            anchor &&
+            ev.button === 0 &&
+            !ev.metaKey &&
+            !ev.ctrlKey &&
+            !ev.shiftKey &&
+            !ev.altKey &&
+            !anchor.hasAttribute('download')
+          ) {
+            const href = (anchor.getAttribute('href') || '').trim();
+            if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) {
+              onNavStartRef.current?.();
+            }
           }
 
           const nodeId = getNodeId(ev.target);

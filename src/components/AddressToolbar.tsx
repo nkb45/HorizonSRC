@@ -3,7 +3,6 @@ import {
   ArrowRight,
   CornerDownLeft,
   Home,
-  Lock,
   RotateCw,
 } from 'lucide-react';
 import type { FormEvent } from 'react';
@@ -159,33 +158,19 @@ export function AddressToolbar({
 
       <form
         onSubmit={handleSubmit}
-        className={`mr-auto ml-0.5 flex h-6.5 min-w-0 flex-1 max-w-2xl items-center rounded-[3px] border border-white/[0.14] bg-white/[0.07] px-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] transition-colors sm:ml-1 ${urlBarFocusClass}`}
+        className={`mx-0.5 flex h-6.5 min-w-0 flex-1 items-center rounded-[3px] border border-white/[0.14] bg-white/[0.07] px-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] transition-colors sm:mx-1 ${urlBarFocusClass}`}
       >
-        {mode === 'html' ? (
+        {mode === 'html' && session.status === 'error' ? (
           <button
             type="button"
             onClick={onRotateKey}
-            aria-label="Rotate encryption key"
+            aria-label="Retry connection"
             title={sessionTitle}
-            className={`flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[2px] px-1 text-[11px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
-              session.status === 'error'
-                ? 'text-red-300 hover:bg-red-500/20'
-                : session.status === 'ready'
-                  ? 'text-white/70 hover:bg-white/10 hover:text-white'
-                  : 'text-white/45'
-            }`}
+            className="flex h-5 shrink-0 cursor-pointer items-center rounded-[2px] px-1 text-[11px] whitespace-nowrap text-red-300 hover:bg-red-500/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
           >
-            <Lock className="h-3 w-3" />
-            {session.status === 'error' ? <span className="hidden sm:inline">Retry</span> : null}
+            <span>Retry</span>
           </button>
-        ) : (
-          <span
-            className="flex h-5 shrink-0 items-center px-1 text-white/75"
-            title={sessionTitle}
-          >
-            <Lock className="h-3 w-3" aria-hidden="true" />
-          </span>
-        )}
+        ) : null}
 
         <label htmlFor="horizon-url-input" className="sr-only">
           URL
