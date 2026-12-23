@@ -221,7 +221,8 @@ export function createHeadlessRouter(): Router {
         return;
       }
       const closed = await headlessManager.closeTab(sessionId, req.params.tabId);
-      res.json({ ok: true, closed });
+      const sessionDestroyed = !headlessManager.hasSession(sessionId);
+      res.json({ ok: true, closed, sessionDestroyed });
     } catch (err) {
       sendHeadlessError(res, err);
     }

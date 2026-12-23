@@ -168,6 +168,8 @@ class HeadlessBrowserManager {
   private obscuraHandle: ObscuraProcessHandle | null = null;
   private browserLaunching: Promise<Browser> | null = null;
   private launchingEngine: HeadlessEngineId | null = null;
+  private launchGeneration = 0;
+  private closingPromise: Promise<void> | null = null;
   private browserVersion: string | null = null;
   private lastUnavailableReason: string | null = null;
   private sessions = new Map<string, HeadlessSession>();
@@ -197,6 +199,9 @@ class HeadlessBrowserManager {
   }
 
   getStatus(): HeadlessStatusSnapshot {
+    if (this.browser && !this.browser.isConnected()) {
+      void this.closeCurrentBrowser();
+    }
     const isRunning = Boolean(this.browser?.isConnected());
     const runningEngine = isRunning ? this.activeEngine : null;
     const engines: HeadlessEngineInfo[] = ENGINE_ORDER.map((id) => {
@@ -251,34 +256,85 @@ class HeadlessBrowserManager {
     };
   }
 
-  private async closeCurrentBrowser(): Promise<void> {
-    const prevEngine = this.activeEngine;
-    const b = this.browser;
-    const obs = this.obscuraHandle;
+  private clearBrowserState(): void {
     this.browser = null;
     this.activeEngine = null;
     this.obscuraHandle = null;
     this.browserVersion = null;
+  }
+
+  private async closeBrowserInstance(
+    b: Browser | null,
+    obs: ObscuraProcessHandle | null,
+    prevEngine: HeadlessEngineId | null
+  ): Promise<void> {
+    const withTimeout = <T,>(promise: Promise<T>, ms = 5_000): Promise<void> =>
+      Promise.race([
+        promise.then(() => undefined, () => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+
     if (b) {
-      await b.close().catch(() => {});
+      await withTimeout(b.close());
     }
     if (obs) {
-      await obs.close().catch(() => {});
+      await withTimeout(obs.close());
     }
     if (b || obs) {
       logger.info('headless.browser.closed', { engine: prevEngine ?? 'unknown' });
     }
   }
 
+  private async closeCurrentBrowser(): Promise<void> {
+    this.launchGeneration += 1;
+
+    if (this.closingPromise) {
+      await this.closingPromise;
+    }
+
+    const prevEngine = this.activeEngine;
+    const b = this.browser;
+    const obs = this.obscuraHandle;
+    if (!b && !obs && !this.activeEngine && !this.browserVersion) {
+      return;
+    }
+    this.clearBrowserState();
+
+    const task = this.closeBrowserInstance(b, obs, prevEngine);
+    this.closingPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.closingPromise === task) {
+        this.closingPromise = null;
+      }
+    }
+  }
+
   private async destroyAllSessions(): Promise<void> {
+    this.launchGeneration += 1;
+    const pendingLaunch = this.browserLaunching;
     const ids = Array.from(this.sessions.keys());
     for (const sid of ids) {
       await this.destroySession(sid);
     }
     await this.closeCurrentBrowser();
+    if (pendingLaunch) {
+      await pendingLaunch.catch(() => {});
+    }
+    if (this.browser || this.obscuraHandle || this.activeEngine) {
+      await this.closeCurrentBrowser();
+    }
   }
 
-  private async launchEngineInstance(engine: HeadlessEngineId, execPath: string): Promise<Browser> {
+  private async launchEngineInstance(
+    engine: HeadlessEngineId,
+    execPath: string,
+    generation: number
+  ): Promise<{ browser: Browser; obs: ObscuraProcessHandle | null }> {
     if (engine === 'obscura') {
       const fontDir = SYSTEM_FONT_DIRS.filter((dir) => fs.existsSync(dir));
       const obs = await loadObscura({
@@ -289,11 +345,14 @@ class HeadlessBrowserManager {
           ? { OBSCURA_BINARY_PATH: config.obscuraExecutablePath }
           : undefined,
       });
-      this.obscuraHandle = obs;
+      if (generation !== this.launchGeneration || this.shuttingDown) {
+        await obs.close().catch(() => {});
+        throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
+      }
       try {
-        return await chromium.connectOverCDP(obs.endpoint, { timeout: 15_000 });
+        const instance = await chromium.connectOverCDP(obs.endpoint, { timeout: 15_000 });
+        return { browser: instance, obs };
       } catch (err) {
-        this.obscuraHandle = null;
         await obs.close().catch(() => {});
         throw err;
       }
@@ -340,12 +399,13 @@ class HeadlessBrowserManager {
       args.push('--no-sandbox', '--disable-setuid-sandbox');
     }
 
-    return chromium.launch({
+    const instance = await chromium.launch({
       executablePath: execPath,
       headless: true,
       args,
       timeout: 25_000,
     });
+    return { browser: instance, obs: null };
   }
 
   private async ensureBrowser(engine: HeadlessEngineId): Promise<Browser> {
@@ -366,16 +426,28 @@ class HeadlessBrowserManager {
       );
     }
 
+    if (this.closingPromise) {
+      await this.closingPromise;
+    }
+
+    if (this.browser && !this.browser.isConnected()) {
+      await this.closeCurrentBrowser();
+    }
+
     // Strict single-active-engine invariant: refuse launching a second engine concurrently
     if (this.browser && this.browser.isConnected()) {
       if (this.activeEngine === engine) {
         return this.browser;
       }
-      throw new HeadlessError(
-        'ENGINE_CONFLICT',
-        `${ENGINE_LABELS[this.activeEngine ?? 'chromium']} is currently running. Only 1 browser engine can run at a time.`,
-        409
-      );
+      if (this.sessions.size === 0) {
+        await this.closeCurrentBrowser();
+      } else {
+        throw new HeadlessError(
+          'ENGINE_CONFLICT',
+          `${ENGINE_LABELS[this.activeEngine ?? 'chromium']} is currently running. Only 1 browser engine can run at a time.`,
+          409
+        );
+      }
     }
 
     if (this.browserLaunching) {
@@ -397,10 +469,17 @@ class HeadlessBrowserManager {
       );
     }
 
+    const myGeneration = ++this.launchGeneration;
     this.launchingEngine = engine;
-    this.browserLaunching = this.launchEngineInstance(engine, execPath)
-      .then((instance) => {
+    const launchPromise = this.launchEngineInstance(engine, execPath, myGeneration)
+      .then(async ({ browser: instance, obs }) => {
+        if (myGeneration !== this.launchGeneration || this.shuttingDown) {
+          await this.closeBrowserInstance(instance, obs, engine);
+          throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
+        }
+
         this.browser = instance;
+        this.obscuraHandle = obs;
         this.activeEngine = engine;
         this.browserVersion = instance.version();
         this.lastUnavailableReason = null;
@@ -416,14 +495,13 @@ class HeadlessBrowserManager {
             shuttingDown: this.shuttingDown,
           });
           if (this.browser === instance) {
-            this.browser = null;
-            this.activeEngine = null;
-            this.browserVersion = null;
-            const obs = this.obscuraHandle;
-            this.obscuraHandle = null;
-            if (obs) {
-              void obs.close().catch(() => {});
+            const currentObs = this.obscuraHandle;
+            this.clearBrowserState();
+            if (currentObs) {
+              void currentObs.close().catch(() => {});
             }
+          } else if (obs) {
+            void obs.close().catch(() => {});
           }
           const existing = Array.from(this.sessions.values());
           this.sessions.clear();
@@ -442,6 +520,9 @@ class HeadlessBrowserManager {
         return instance;
       })
       .catch((err) => {
+        if (err instanceof HeadlessError && err.code === 'LAUNCH_CANCELLED') {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : `Failed to launch ${ENGINE_LABELS[engine]}`;
         this.lastUnavailableReason = sanitizeDiagnosticText(msg);
         logger.error('headless.browser.launch_failed', {
@@ -455,11 +536,14 @@ class HeadlessBrowserManager {
         );
       })
       .finally(() => {
-        this.browserLaunching = null;
-        this.launchingEngine = null;
+        if (this.browserLaunching === launchPromise) {
+          this.browserLaunching = null;
+          this.launchingEngine = null;
+        }
       });
 
-    return this.browserLaunching;
+    this.browserLaunching = launchPromise;
+    return launchPromise;
   }
 
   private recordDiagnostic(
@@ -544,14 +628,35 @@ class HeadlessBrowserManager {
       );
     }
 
+    if (this.closingPromise) {
+      await this.closingPromise;
+    }
+
+    if (this.browser && !this.browser.isConnected()) {
+      await this.closeCurrentBrowser();
+    }
+
+    // Reap any orphaned browser left behind with 0 active sessions before checking the engine lock
+    if (
+      this.sessions.size === 0 &&
+      !this.browserLaunching &&
+      (this.browser || this.obscuraHandle || this.activeEngine)
+    ) {
+      await this.closeCurrentBrowser();
+    }
+
     // Strict single-active-engine lock: if switching engines with replaceActive, close old engine completely first
-    if (this.activeEngine && this.activeEngine !== requestedEngine) {
+    const currentEngine =
+      (this.browser?.isConnected() ? this.activeEngine : null) ??
+      this.launchingEngine ??
+      this.activeEngine;
+    if (currentEngine && currentEngine !== requestedEngine) {
       if (options.replaceActive) {
         await this.destroyAllSessions();
       } else {
         throw new HeadlessError(
           'ENGINE_CONFLICT',
-          `${ENGINE_LABELS[this.activeEngine]} is currently active. Only 1 browser engine can run at a time.`,
+          `${ENGINE_LABELS[currentEngine]} is currently active. Only 1 browser engine can run at a time.`,
           409
         );
       }
@@ -586,49 +691,62 @@ class HeadlessBrowserManager {
       contextOptions.userAgent =
         'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     }
-    const context = await browser.newContext(contextOptions);
 
-    const now = Date.now();
-    const session: HeadlessSession = {
-      sessionId,
-      engine: requestedEngine,
-      context,
-      tabs: new Map(),
-      createdAt: now,
-      lastActivityAt: now,
-      expiresAt: now + config.headlessSessionTtlMs,
-      blockHeavyMedia: config.headlessBlockHeavyMedia,
-      diagnostics: [],
-      nextDiagId: 1,
-    };
+    let context: BrowserContext | null = null;
+    let session: HeadlessSession;
+    try {
+      context = await browser.newContext(contextOptions);
 
-    // Enforce SSRF/DNS validation on EVERY request made by Chromium in this context
-    await context.route('**/*', async (route: Route) => {
-      const req = route.request();
-      const rawUrl = req.url();
-      const rType = req.resourceType();
+      const now = Date.now();
+      session = {
+        sessionId,
+        engine: requestedEngine,
+        context,
+        tabs: new Map(),
+        createdAt: now,
+        lastActivityAt: now,
+        expiresAt: now + config.headlessSessionTtlMs,
+        blockHeavyMedia: config.headlessBlockHeavyMedia,
+        diagnostics: [],
+        nextDiagId: 1,
+      };
 
-      if (session.blockHeavyMedia && HEAVY_RESOURCE_TYPES.has(rType)) {
-        await route.abort('blockedbyclient').catch(() => {});
-        return;
+      // Enforce SSRF/DNS validation on EVERY request made by Chromium in this context
+      await context.route('**/*', async (route: Route) => {
+        const req = route.request();
+        const rawUrl = req.url();
+        const rType = req.resourceType();
+
+        if (session.blockHeavyMedia && HEAVY_RESOURCE_TYPES.has(rType)) {
+          await route.abort('blockedbyclient').catch(() => {});
+          return;
+        }
+
+        const check = await validateChromiumRequestUrl(rawUrl, rType);
+        if (!check.allowed) {
+          const entry = this.recordDiagnostic(
+            session,
+            'ssrf_blocked',
+            `Blocked ${rType}: ${check.reason}`,
+            { originHost: check.originHost }
+          );
+          const firstTab = session.tabs.values().next().value;
+          if (firstTab) this.emitDiagnostic(session, firstTab, entry);
+          await route.abort('blockedbyclient').catch(() => {});
+          return;
+        }
+
+        await route.continue().catch(() => {});
+      });
+    } catch (err) {
+      if (context) {
+        await context.close().catch(() => {});
       }
-
-      const check = await validateChromiumRequestUrl(rawUrl, rType);
-      if (!check.allowed) {
-        const entry = this.recordDiagnostic(
-          session,
-          'ssrf_blocked',
-          `Blocked ${rType}: ${check.reason}`,
-          { originHost: check.originHost }
-        );
-        const firstTab = session.tabs.values().next().value;
-        if (firstTab) this.emitDiagnostic(session, firstTab, entry);
-        await route.abort('blockedbyclient').catch(() => {});
-        return;
+      if (this.sessions.size === 0) {
+        await this.closeCurrentBrowser();
       }
-
-      await route.continue().catch(() => {});
-    });
+      throw err;
+    }
 
     this.sessions.set(sessionId, session);
     logger.info('headless.session.created', {
@@ -645,6 +763,10 @@ class HeadlessBrowserManager {
       tabs: [],
       diagnostics: [],
     };
+  }
+
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
   }
 
   getSession(sessionId: string): HeadlessSession | null {
@@ -713,8 +835,11 @@ class HeadlessBrowserManager {
 
     logger.info('headless.session.destroyed', { activeSessions: this.sessions.size });
 
-    // Free browser RAM when no sessions remain
-    if (this.sessions.size === 0 && this.browser) {
+    // Free browser RAM and release engine lock immediately when no sessions remain
+    if (
+      this.sessions.size === 0 &&
+      (this.browser || this.obscuraHandle || this.activeEngine || this.browserLaunching)
+    ) {
       await this.closeCurrentBrowser();
     }
     return true;
@@ -860,6 +985,10 @@ class HeadlessBrowserManager {
     session.tabs.delete(tabId);
     await this.stopScreencast(tab);
     await tab.page.close({ runBeforeUnload: false }).catch(() => {});
+    // Closing the last tab in a session destroys the empty session so the active engine lock is released
+    if (session.tabs.size === 0) {
+      await this.destroySession(sessionId);
+    }
     return true;
   }
 
@@ -1192,6 +1321,14 @@ class HeadlessBrowserManager {
         logger.info('headless.session.reaped', { idleMs });
         await this.destroySession(sid);
       }
+    }
+    if (
+      this.sessions.size === 0 &&
+      !this.browserLaunching &&
+      (this.browser || this.obscuraHandle || this.activeEngine)
+    ) {
+      logger.info('headless.browser.reaped_orphan', { engine: this.activeEngine ?? 'unknown' });
+      await this.closeCurrentBrowser();
     }
   }
 

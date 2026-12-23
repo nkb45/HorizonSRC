@@ -209,17 +209,23 @@ export async function createHeadlessTab(
 export async function closeHeadlessTab(
   sessionId: string,
   htabId: string
-): Promise<void> {
+): Promise<{ closed: boolean; sessionDestroyed: boolean }> {
   try {
-    await fetch(
+    const res = await fetch(
       `/api/headless/tabs/${encodeURIComponent(htabId)}?hsid=${encodeURIComponent(sessionId)}`,
       {
         method: 'DELETE',
         credentials: 'same-origin',
       }
     );
+    if (!res.ok) return { closed: false, sessionDestroyed: false };
+    const data = (await res.json()) as { closed?: boolean; sessionDestroyed?: boolean };
+    return {
+      closed: Boolean(data.closed),
+      sessionDestroyed: Boolean(data.sessionDestroyed),
+    };
   } catch {
-    // ignore cleanup failures
+    return { closed: false, sessionDestroyed: false };
   }
 }
 
