@@ -31,6 +31,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && if [ -z "${EXPECTED_SHA256}" ] && [ "${LIGHTPANDA_VERSION}" = "1.0.10" ] && [ "${LP_ASSET}" = "lightpanda-x86_64-linux" ]; then EXPECTED_SHA256="${LIGHTPANDA_SHA256_X86_64}"; fi \
     && if [ -n "${EXPECTED_SHA256}" ]; then echo "${EXPECTED_SHA256}  /usr/local/bin/lightpanda" | sha256sum -c -; fi \
     && chmod 0755 /usr/local/bin/lightpanda \
+    && SHELL_BIN="$(find /ms-playwright -maxdepth 4 -type f -name 'chrome-headless-shell' | head -n 1)" \
+    && test -x "${SHELL_BIN}" \
+    && ln -sfn "$(dirname "${SHELL_BIN}")" /ms-playwright/chrome-headless-shell-linux64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy application source and build frontend assets
@@ -38,7 +41,8 @@ COPY . .
 RUN npm run build
 
 # Run as a non-root user (the base node image provides 'node')
-RUN chown -R node:node /app /ms-playwright /usr/local/bin/lightpanda
+RUN chown -R node:node /app /ms-playwright /usr/local/bin/lightpanda \
+    && chmod -R a+rX /ms-playwright
 USER node
 
 EXPOSE 10000

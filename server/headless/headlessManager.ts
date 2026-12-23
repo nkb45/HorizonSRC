@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { getPlatformKey, loadObscura } from 'obscura-node';
 import type { Browser, BrowserContext, CDPSession, Page, Route } from 'playwright';
@@ -273,6 +274,73 @@ async function waitForLocalTcpPort(
   throw new Error(`Timed out waiting for Lightpanda CDP on ${host}:${port}.`);
 }
 
+const CHROMIUM_SHELL_RELATIVE_CANDIDATES = [
+  path.join('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+  path.join('chrome-headless-shell-linux-arm64', 'chrome-headless-shell'),
+  path.join('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+  path.join('chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+  path.join('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+  'chrome-headless-shell',
+];
+
+const CHROMIUM_FULL_RELATIVE_CANDIDATES = [
+  path.join('chrome-linux64', 'chrome'),
+  path.join('chrome-linux', 'chrome'),
+  path.join('chrome-linux-arm64', 'chrome'),
+  path.join('chrome-win64', 'chrome.exe'),
+];
+
+function extractRevisionNumber(dirName: string): number {
+  const match = /-(\d+)$/.exec(dirName);
+  return match ? Number.parseInt(match[1], 10) : 0;
+}
+
+export function resolveChromiumInPlaywrightCache(cacheDirs: readonly string[]): string | null {
+  const seenDirs = new Set<string>();
+
+  for (const rawDir of cacheDirs) {
+    if (!rawDir) continue;
+    const cacheDir = path.resolve(rawDir);
+    if (seenDirs.has(cacheDir)) continue;
+    seenDirs.add(cacheDir);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cacheDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const shellDirs = entries
+      .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && e.name.startsWith('chromium_headless_shell-'))
+      .sort((a, b) => extractRevisionNumber(b.name) - extractRevisionNumber(a.name));
+
+    for (const dir of shellDirs) {
+      for (const rel of CHROMIUM_SHELL_RELATIVE_CANDIDATES) {
+        const candidate = path.join(cacheDir, dir.name, rel);
+        if (isExecutableFile(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
+    const fullDirs = entries
+      .filter((e) => (e.isDirectory() || e.isSymbolicLink()) && e.name.startsWith('chromium-'))
+      .sort((a, b) => extractRevisionNumber(b.name) - extractRevisionNumber(a.name));
+
+    for (const dir of fullDirs) {
+      for (const rel of CHROMIUM_FULL_RELATIVE_CANDIDATES) {
+        const candidate = path.join(cacheDir, dir.name, rel);
+        if (isExecutableFile(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
   if (engine === 'obscura') {
     return resolveObscuraExecutable();
@@ -282,24 +350,49 @@ function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
   }
 
   const overridePath = config.headlessExecutablePath;
-  if (overridePath && fs.existsSync(overridePath)) {
+  if (overridePath && isExecutableFile(overridePath)) {
     return overridePath;
   }
 
+  let defaultPath: string | null = null;
+  try {
+    defaultPath = chromium.executablePath() || null;
+  } catch {
+    defaultPath = null;
+  }
+  if (defaultPath && isExecutableFile(defaultPath)) {
+    return defaultPath;
+  }
+
+  const cacheDirs: string[] = [];
+  const envBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (envBrowsersPath && envBrowsersPath !== '0') {
+    cacheDirs.push(envBrowsersPath);
+  } else if (envBrowsersPath === '0') {
+    cacheDirs.push(path.join(process.cwd(), 'node_modules', 'playwright-core', '.local-browsers'));
+  }
+  if (defaultPath) {
+    // e.g. /ms-playwright/chromium-1260/chrome-linux64/chrome -> /ms-playwright
+    cacheDirs.push(path.dirname(path.dirname(path.dirname(defaultPath))));
+  }
+  cacheDirs.push(
+    '/ms-playwright',
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+    '/home/node/.cache/ms-playwright',
+    '/root/.cache/ms-playwright'
+  );
+
+  const cachedChromium = resolveChromiumInPlaywrightCache(cacheDirs);
+  if (cachedChromium) {
+    return cachedChromium;
+  }
+
   for (const candidate of KNOWN_CHROMIUM_FALLBACK_PATHS) {
-    if (fs.existsSync(candidate)) {
+    if (isExecutableFile(candidate)) {
       return candidate;
     }
   }
 
-  try {
-    const defaultPath = chromium.executablePath();
-    if (defaultPath && fs.existsSync(defaultPath)) {
-      return defaultPath;
-    }
-  } catch {
-    // ignore path resolution error
-  }
   return null;
 }
 

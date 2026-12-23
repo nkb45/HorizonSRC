@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { encryptUrl } from '../crypto/aesGcm.ts';
 import { keyExchangeManager } from '../crypto/keyExchange.ts';
@@ -17,6 +20,7 @@ import {
   HeadlessError,
   headlessManager,
   isValidHeadlessEngine,
+  resolveChromiumInPlaywrightCache,
 } from '../headless/headlessManager.ts';
 import { createHeadlessRouter } from '../routes/headlessRoutes.ts';
 import express from 'express';
@@ -132,6 +136,20 @@ describe('headlessRoutes & /api/health', () => {
     assert.equal(lpRenderWhenAvailable.dom.available, true);
     assert.equal(lpRenderWhenAvailable.screenshot.available, false);
     assert.ok(lpRenderWhenAvailable.screenshot.reason);
+
+    // Verify Playwright --only-shell cache layout (as produced in Dockerfile) resolves cleanly without symlinks
+    const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'horizon-pw-cache-'));
+    try {
+      const olderShell = path.join(tmpCache, 'chromium_headless_shell-1200', 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+      const newerShell = path.join(tmpCache, 'chromium_headless_shell-1247', 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+      fs.mkdirSync(path.dirname(olderShell), { recursive: true });
+      fs.mkdirSync(path.dirname(newerShell), { recursive: true });
+      fs.writeFileSync(olderShell, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.writeFileSync(newerShell, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      assert.equal(resolveChromiumInPlaywrightCache([tmpCache]), newerShell);
+    } finally {
+      fs.rmSync(tmpCache, { recursive: true, force: true });
+    }
 
     const statusRes = await fetch(`${baseUrl}/api/headless/status`, {
       headers: { Origin: baseUrl },
