@@ -29,36 +29,15 @@ export class InvalidTargetUrlError extends Error {
   }
 }
 
-export function validateTargetUrl(rawUrl: string, allowedPorts: Set<number>): URL {
-  if (typeof rawUrl !== 'string') {
-    throw new InvalidTargetUrlError('URL must be a string');
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
-    throw new InvalidTargetUrlError('URL is empty or exceeds maximum length');
-  }
-  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
-    throw new InvalidTargetUrlError('URL contains invalid control characters');
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new InvalidTargetUrlError('Malformed URL');
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new InvalidTargetUrlError(`Unsupported protocol: ${parsed.protocol}`);
-  }
-
+function validateHostAndPort(parsed: URL, allowedPorts: Set<number>): void {
   if (parsed.username || parsed.password) {
     throw new InvalidTargetUrlError('URLs containing embedded credentials are not allowed');
   }
 
+  const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const effectivePort = parsed.port
     ? Number.parseInt(parsed.port, 10)
-    : parsed.protocol === 'https:'
+    : isSecure
       ? 443
       : 80;
 
@@ -88,6 +67,58 @@ export function validateTargetUrl(rawUrl: string, allowedPorts: Set<number>): UR
     // Reject single-label hostnames (e.g. intranet services like http://redis or http://db)
     throw new SsrfBlockedError('Single-label internal hostnames are not permitted');
   }
+}
 
+export function validateTargetUrl(rawUrl: string, allowedPorts: Set<number>): URL {
+  if (typeof rawUrl !== 'string') {
+    throw new InvalidTargetUrlError('URL must be a string');
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
+    throw new InvalidTargetUrlError('URL is empty or exceeds maximum length');
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new InvalidTargetUrlError('URL contains invalid control characters');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new InvalidTargetUrlError('Malformed URL');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new InvalidTargetUrlError(`Unsupported protocol: ${parsed.protocol}`);
+  }
+
+  validateHostAndPort(parsed, allowedPorts);
+  return parsed;
+}
+
+export function validateWebSocketUrl(rawUrl: string, allowedPorts: Set<number>): URL {
+  if (typeof rawUrl !== 'string') {
+    throw new InvalidTargetUrlError('WebSocket URL must be a string');
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
+    throw new InvalidTargetUrlError('WebSocket URL is empty or exceeds maximum length');
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new InvalidTargetUrlError('WebSocket URL contains invalid control characters');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new InvalidTargetUrlError('Malformed WebSocket URL');
+  }
+
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new InvalidTargetUrlError(`Unsupported WebSocket protocol: ${parsed.protocol}`);
+  }
+
+  validateHostAndPort(parsed, allowedPorts);
   return parsed;
 }

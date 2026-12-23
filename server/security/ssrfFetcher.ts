@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import zlib from 'node:zlib';
-import { Transform } from 'node:stream';
+import { Transform, PassThrough } from 'node:stream';
 import type { LookupAddress } from 'node:dns';
 import { assertPublicIp, SsrfBlockedError } from './ipGuard.ts';
 import { validateTargetUrl } from './urlValidator.ts';
@@ -28,14 +28,34 @@ export interface SsrfFetchOptions {
   headers?: Record<string, string>;
   body?: Buffer;
   cookieJar?: SessionCookieJar;
+  signal?: AbortSignal;
+  /** Keep upstream Content-Encoding untouched only when explicitly requested */
+  preserveEncoding?: boolean;
+  /** Disable idle socket timeout (for SSE streams) while keeping connect/header timeout */
+  isStreamingEvent?: boolean;
 }
 
 export interface SsrfFetchResponse {
   finalUrl: string;
   statusCode: number;
+  statusText: string;
   contentType: string;
   headers: Record<string, string>;
   body: Buffer;
+}
+
+export interface SsrfStreamResponse {
+  finalUrl: string;
+  statusCode: number;
+  statusText: string;
+  contentType: string;
+  headers: Record<string, string>;
+  /** Decompressed (or pass-through) readable stream with byte limit enforced */
+  stream: NodeJS.ReadableStream;
+  /** Whether Content-Encoding was decoded (so callers should omit Content-Encoding/Content-Length) */
+  decompressed: boolean;
+  /** Immediately aborts the upstream socket and destroys the stream */
+  abort: () => void;
 }
 
 export class ResponseTooLargeError extends Error {
@@ -49,6 +69,13 @@ export class FetchTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'FetchTimeoutError';
+  }
+}
+
+export class ConcurrencyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConcurrencyLimitError';
   }
 }
 
@@ -69,8 +96,9 @@ export async function resolveAndValidateDns(
   let records: LookupAddress[];
   try {
     records = await dnsResolver(bare);
-  } catch {
-    throw new Error(`DNS resolution failed for host`);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'DNS_ERROR';
+    throw new Error(`DNS resolution failed for host (${code})`);
   }
 
   if (!records || records.length === 0) {
@@ -104,27 +132,74 @@ function createByteLimiter(maxBytes: number): Transform {
   });
 }
 
-function readBoundedResponse(
+function createDecompressedStream(
   res: http.IncomingMessage,
-  maxBytes: number
+  maxBytes: number,
+  preserveEncoding: boolean
+): { stream: NodeJS.ReadableStream; decompressed: boolean; cleanup: () => void } {
+  const rawEncoding = (res.headers['content-encoding'] || '').toLowerCase().trim();
+  const encoding = preserveEncoding ? '' : rawEncoding;
+  const rawLimiter = createByteLimiter(maxBytes);
+  const decodedLimiter = createByteLimiter(maxBytes);
+  const output = new PassThrough();
+
+  let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+  let cleaned = false;
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    res.destroy();
+    rawLimiter.destroy();
+    if (decompressor) decompressor.destroy();
+    decodedLimiter.destroy();
+    output.destroy();
+  };
+
+  const fail = (err: Error) => {
+    if (!output.destroyed) {
+      output.destroy(err);
+    }
+    res.destroy();
+    rawLimiter.destroy();
+    if (decompressor) decompressor.destroy();
+    decodedLimiter.destroy();
+  };
+
+  res.on('error', fail);
+  rawLimiter.on('error', fail);
+  decodedLimiter.on('error', fail);
+
+  if (encoding === 'gzip' || encoding === 'x-gzip') {
+    decompressor = zlib.createGunzip();
+    decompressor.on('error', fail);
+    res.pipe(rawLimiter).pipe(decompressor).pipe(decodedLimiter).pipe(output);
+    return { stream: output, decompressed: true, cleanup };
+  }
+
+  if (encoding === 'deflate' || encoding === 'x-deflate') {
+    decompressor = zlib.createInflate();
+    decompressor.on('error', fail);
+    res.pipe(rawLimiter).pipe(decompressor).pipe(decodedLimiter).pipe(output);
+    return { stream: output, decompressed: true, cleanup };
+  }
+
+  if (encoding === 'br') {
+    decompressor = zlib.createBrotliDecompress();
+    decompressor.on('error', fail);
+    res.pipe(rawLimiter).pipe(decompressor).pipe(decodedLimiter).pipe(output);
+    return { stream: output, decompressed: true, cleanup };
+  }
+
+  res.pipe(rawLimiter).pipe(output);
+  return { stream: output, decompressed: false, cleanup };
+}
+
+function readStreamToBuffer(
+  stream: NodeJS.ReadableStream,
+  res: http.IncomingMessage
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const contentLengthHeader = res.headers['content-length'];
-    if (contentLengthHeader) {
-      const declared = Number.parseInt(
-        Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader,
-        10
-      );
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        res.destroy();
-        reject(new ResponseTooLargeError(`Declared Content-Length ${declared} exceeds limit`));
-        return;
-      }
-    }
-
-    const encoding = (res.headers['content-encoding'] || '').toLowerCase().trim();
-    const rawLimiter = createByteLimiter(maxBytes);
-    const decodedLimiter = createByteLimiter(maxBytes);
     const chunks: Buffer[] = [];
     let settled = false;
 
@@ -135,43 +210,15 @@ function readBoundedResponse(
       reject(err);
     };
 
-    let outputStream: NodeJS.ReadableStream;
-    if (encoding === 'gzip') {
-      const gunzip = zlib.createGunzip();
-      res.on('error', fail);
-      rawLimiter.on('error', fail);
-      gunzip.on('error', fail);
-      decodedLimiter.on('error', fail);
-      outputStream = res.pipe(rawLimiter).pipe(gunzip).pipe(decodedLimiter);
-    } else if (encoding === 'deflate') {
-      const inflate = zlib.createInflate();
-      res.on('error', fail);
-      rawLimiter.on('error', fail);
-      inflate.on('error', fail);
-      decodedLimiter.on('error', fail);
-      outputStream = res.pipe(rawLimiter).pipe(inflate).pipe(decodedLimiter);
-    } else if (encoding === 'br') {
-      const brotli = zlib.createBrotliDecompress();
-      res.on('error', fail);
-      rawLimiter.on('error', fail);
-      brotli.on('error', fail);
-      decodedLimiter.on('error', fail);
-      outputStream = res.pipe(rawLimiter).pipe(brotli).pipe(decodedLimiter);
-    } else {
-      res.on('error', fail);
-      rawLimiter.on('error', fail);
-      outputStream = res.pipe(rawLimiter);
-    }
-
-    outputStream.on('data', (chunk: Buffer) => {
-      chunks.push(chunk);
+    stream.on('data', (chunk: Buffer) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     });
-    outputStream.on('end', () => {
+    stream.on('end', () => {
       if (settled) return;
       settled = true;
       resolve(Buffer.concat(chunks));
     });
-    outputStream.on('error', fail);
+    stream.on('error', fail);
   });
 }
 
@@ -203,13 +250,17 @@ function buildSafeUpstreamHeaders(
   targetUrl: URL,
   customHeaders: Record<string, string> | undefined,
   body: Buffer | undefined,
-  cookieHeader: string | null
+  cookieHeader: string | null,
+  preserveEncoding: boolean,
+  isStreamingEvent: boolean
 ): Record<string, string> {
   const out: Record<string, string> = {
     Host: targetUrl.host,
     'User-Agent': 'HorizonSRC-Proxy/1.0',
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/css,image/*,*/*;q=0.8',
-    'Accept-Encoding': 'gzip, deflate, br',
+    Accept: isStreamingEvent
+      ? 'text/event-stream'
+      : 'text/html,application/xhtml+xml,application/xml;q=0.9,text/css,image/avif,image/webp,image/*,*/*;q=0.8',
+    'Accept-Encoding': isStreamingEvent || preserveEncoding ? 'identity' : 'gzip, deflate, br',
     Connection: 'close',
   };
 
@@ -217,7 +268,9 @@ function buildSafeUpstreamHeaders(
     for (const [rawKey, rawVal] of Object.entries(customHeaders)) {
       const lower = rawKey.trim().toLowerCase();
       if (!lower || FORBIDDEN_FORWARD_HEADERS.has(lower)) continue;
-      if (lower.startsWith('sec-') || lower.startsWith('x-browser-')) continue;
+      if (lower.startsWith('sec-') || lower.startsWith('x-browser-') || lower.startsWith('x-horizon-')) {
+        continue;
+      }
       if (typeof rawVal !== 'string' || /[\r\n\0]/.test(rawVal)) continue;
       out[rawKey.trim()] = rawVal;
     }
@@ -240,9 +293,16 @@ function singlePinnedRequest(
   timeoutMs: number,
   method: AllowedHttpMethod,
   headers: Record<string, string>,
-  body: Buffer | undefined
-): Promise<http.IncomingMessage> {
+  body: Buffer | undefined,
+  signal?: AbortSignal,
+  isStreamingEvent?: boolean
+): Promise<{ req: http.ClientRequest; res: http.IncomingMessage }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Request aborted'));
+      return;
+    }
+
     const isHttps = targetUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
     const port = targetUrl.port
@@ -269,9 +329,10 @@ function singlePinnedRequest(
       }
     };
 
+    const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
     const requestOptions: https.RequestOptions & { autoSelectFamily?: boolean } = {
       protocol: targetUrl.protocol,
-      hostname: targetUrl.hostname.replace(/^\[|\]$/g, ''),
+      hostname: bareHost,
       port,
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method,
@@ -279,18 +340,34 @@ function singlePinnedRequest(
       lookup: pinnedLookup as unknown as net.LookupFunction,
       autoSelectFamily: false,
       headers,
-      ...(isHttps ? { servername: targetUrl.hostname.replace(/^\[|\]$/g, '') } : {}),
+      ...(isHttps && net.isIP(bareHost) === 0 ? { servername: bareHost } : {}),
     };
 
     const req = transport.request(requestOptions, (res) => {
-      resolve(res);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (isStreamingEvent) {
+        req.setTimeout(0);
+      }
+      resolve({ req, res });
     });
+
+    const onAbort = () => {
+      req.destroy(new Error('Request aborted'));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     req.on('timeout', () => {
       req.destroy(new FetchTimeoutError(`Upstream request timed out after ${timeoutMs}ms`));
     });
 
     req.on('error', (err) => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       reject(err);
     });
 
@@ -303,11 +380,30 @@ function singlePinnedRequest(
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const NO_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
-export async function fetchWithSsrfGuard(
+function normalizeResponseHeaders(rawHeaders: http.IncomingHttpHeaders): Record<string, string> {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v === 'string') {
+      normalized[k.toLowerCase()] = v;
+    } else if (Array.isArray(v)) {
+      normalized[k.toLowerCase()] = v.join(', ');
+    }
+  }
+  return normalized;
+}
+
+async function executePinnedWithRedirects(
   initialUrl: string,
   options: SsrfFetchOptions
-): Promise<SsrfFetchResponse> {
+): Promise<{
+  finalUrl: string;
+  method: AllowedHttpMethod;
+  req: http.ClientRequest;
+  res: http.IncomingMessage;
+  headers: Record<string, string>;
+}> {
   const deadline = Date.now() + options.timeoutMs;
   let currentUrl = initialUrl;
   let currentMethod: AllowedHttpMethod = options.method ?? 'GET';
@@ -316,34 +412,37 @@ export async function fetchWithSsrfGuard(
   let redirects = 0;
 
   while (true) {
+    if (options.signal?.aborted) {
+      throw new Error('Request aborted');
+    }
+
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       throw new FetchTimeoutError('Request exceeded total timeout deadline');
     }
 
     const parsedUrl = validateTargetUrl(currentUrl, options.allowedPorts);
-    const pinnedTarget = await resolveAndValidateDns(
-      parsedUrl.hostname,
-      options.dnsResolver
-    );
+    const pinnedTarget = await resolveAndValidateDns(parsedUrl.hostname, options.dnsResolver);
 
-    const cookieHeader = options.cookieJar
-      ? options.cookieJar.getCookieHeader(parsedUrl)
-      : null;
+    const cookieHeader = options.cookieJar ? options.cookieJar.getCookieHeader(parsedUrl) : null;
     const upstreamHeaders = buildSafeUpstreamHeaders(
       parsedUrl,
       currentHeaders,
       currentBody,
-      cookieHeader
+      cookieHeader,
+      Boolean(options.preserveEncoding),
+      Boolean(options.isStreamingEvent)
     );
 
-    const res = await singlePinnedRequest(
+    const { req, res } = await singlePinnedRequest(
       parsedUrl,
       pinnedTarget,
       remainingMs,
       currentMethod,
       upstreamHeaders,
-      currentBody
+      currentBody,
+      options.signal,
+      options.isStreamingEvent
     );
     const statusCode = res.statusCode ?? 0;
 
@@ -355,6 +454,7 @@ export async function fetchWithSsrfGuard(
     if (REDIRECT_STATUSES.has(statusCode)) {
       const locationHeader = res.headers.location;
       res.destroy();
+      req.destroy();
 
       if (!locationHeader || Array.isArray(locationHeader)) {
         throw new Error('Invalid redirect Location header');
@@ -363,7 +463,12 @@ export async function fetchWithSsrfGuard(
         throw new SsrfBlockedError(`Exceeded maximum redirect limit (${options.maxRedirects})`);
       }
 
-      const nextUrl = new URL(locationHeader, parsedUrl.toString()).toString();
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(locationHeader, parsedUrl.toString()).toString();
+      } catch {
+        throw new Error('Malformed redirect Location header');
+      }
       const nextParsed = new URL(nextUrl);
 
       // Strip sensitive custom headers if redirecting to a different origin
@@ -400,28 +505,120 @@ export async function fetchWithSsrfGuard(
       continue;
     }
 
-    const body =
-      currentMethod === 'HEAD'
-        ? (res.destroy(), Buffer.alloc(0))
-        : await readBoundedResponse(res, options.maxBytes);
-
-    const normalizedHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(res.headers)) {
-      if (typeof v === 'string') {
-        normalizedHeaders[k.toLowerCase()] = v;
-      } else if (Array.isArray(v)) {
-        normalizedHeaders[k.toLowerCase()] = v.join(', ');
-      }
-    }
-
-    const contentType = normalizedHeaders['content-type'] || 'application/octet-stream';
-
     return {
       finalUrl: parsedUrl.toString(),
-      statusCode,
-      contentType,
-      headers: normalizedHeaders,
-      body,
+      method: currentMethod,
+      req,
+      res,
+      headers: normalizeResponseHeaders(res.headers),
     };
   }
+}
+
+export async function fetchWithSsrfGuard(
+  initialUrl: string,
+  options: SsrfFetchOptions
+): Promise<SsrfFetchResponse> {
+  const { finalUrl, method, res, headers } = await executePinnedWithRedirects(initialUrl, options);
+  const statusCode = res.statusCode ?? 0;
+  const statusText = res.statusMessage || '';
+  const contentType = headers['content-type'] || 'application/octet-stream';
+
+  let body: Buffer;
+  if (method === 'HEAD' || NO_BODY_STATUSES.has(statusCode)) {
+    res.destroy();
+    body = Buffer.alloc(0);
+  } else {
+    const contentLengthHeader = headers['content-length'];
+    if (contentLengthHeader) {
+      const declared = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declared) && declared > options.maxBytes) {
+        res.destroy();
+        throw new ResponseTooLargeError(`Declared Content-Length ${declared} exceeds limit`);
+      }
+    }
+    const { stream } = createDecompressedStream(res, options.maxBytes, Boolean(options.preserveEncoding));
+    body = await readStreamToBuffer(stream, res);
+  }
+
+  return {
+    finalUrl,
+    statusCode,
+    statusText,
+    contentType,
+    headers,
+    body,
+  };
+}
+
+/**
+ * Streaming variant of fetchWithSsrfGuard for large assets, media, downloads,
+ * binary fetch responses, and EventSource streams without full-response buffering.
+ */
+export async function fetchStreamWithSsrfGuard(
+  initialUrl: string,
+  options: SsrfFetchOptions
+): Promise<SsrfStreamResponse> {
+  const { finalUrl, method, req, res, headers } = await executePinnedWithRedirects(
+    initialUrl,
+    options
+  );
+  const statusCode = res.statusCode ?? 0;
+  const statusText = res.statusMessage || '';
+  const contentType = headers['content-type'] || 'application/octet-stream';
+
+  if (method === 'HEAD' || NO_BODY_STATUSES.has(statusCode)) {
+    res.destroy();
+    const empty = new PassThrough();
+    empty.end();
+    return {
+      finalUrl,
+      statusCode,
+      statusText,
+      contentType,
+      headers,
+      stream: empty,
+      decompressed: false,
+      abort: () => {
+        req.destroy();
+        empty.destroy();
+      },
+    };
+  }
+
+  const contentLengthHeader = headers['content-length'];
+  if (contentLengthHeader && !options.isStreamingEvent) {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > options.maxBytes) {
+      res.destroy();
+      req.destroy();
+      throw new ResponseTooLargeError(`Declared Content-Length ${declared} exceeds limit`);
+    }
+  }
+
+  const { stream, decompressed, cleanup } = createDecompressedStream(
+    res,
+    options.maxBytes,
+    Boolean(options.preserveEncoding)
+  );
+
+  const abort = () => {
+    cleanup();
+    req.destroy();
+  };
+
+  if (options.signal) {
+    options.signal.addEventListener('abort', abort, { once: true });
+  }
+
+  return {
+    finalUrl,
+    statusCode,
+    statusText,
+    contentType,
+    headers,
+    stream,
+    decompressed,
+    abort,
+  };
 }

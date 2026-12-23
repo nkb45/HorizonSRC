@@ -12,10 +12,26 @@ import {
 } from './core/browserProxyClient';
 import type { ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
+import {
+  HOME_WALLPAPERS,
+  loadSavedWallpaperId,
+  saveWallpaperId,
+} from './core/wallpapers';
 
 export default function App() {
   const browser = useHorizonBrowser();
-  const [mode, setMode] = useState<ProxyMode>('html');
+  const [mode, setMode] = useState<ProxyMode>('browser');
+  const [wallpaperId, setWallpaperId] = useState<string>(() => loadSavedWallpaperId());
+  const [prevWallpaperId, setPrevWallpaperId] = useState<string | null>(null);
+  const fadeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (fadeTimerRef.current !== null) {
+        window.clearTimeout(fadeTimerRef.current);
+      }
+    };
+  }, []);
 
   const [vSessionId, setVSessionId] = useState<string | null>(null);
   const [vCookieCount, setVCookieCount] = useState<number>(0);
@@ -244,14 +260,18 @@ export default function App() {
   }, [vSessionId]);
 
   const handleUserSubmit = useCallback(
-    (raw: string) => {
+    (raw: string, overrideMode?: ProxyMode) => {
       const resolved = resolveInputToUrlOrSearch(raw);
       if (!resolved.ok) {
         browser.applyExternalTabError(activeTab.id, resolved.reason);
         return;
       }
+      const targetMode = overrideMode ?? mode;
+      if (overrideMode) {
+        setMode(overrideMode);
+      }
       void navigateUnified(activeTab.id, resolved.normalizedUrl, {
-        targetMode: mode,
+        targetMode,
         pushHistory: true,
       });
     },
@@ -333,15 +353,71 @@ export default function App() {
         ? 'Connecting...'
         : null;
 
+  const activeWallpaper =
+    HOME_WALLPAPERS.find((item) => item.id === wallpaperId) ?? HOME_WALLPAPERS[0];
+  const isHome = !activeTab.proxySrc;
+
+  const handleSelectWallpaper = useCallback(
+    (id: string) => {
+      if (id === wallpaperId) return;
+      setPrevWallpaperId(wallpaperId);
+      setWallpaperId(id);
+      saveWallpaperId(id);
+      if (fadeTimerRef.current !== null) {
+        window.clearTimeout(fadeTimerRef.current);
+      }
+      fadeTimerRef.current = window.setTimeout(() => {
+        setPrevWallpaperId(null);
+        fadeTimerRef.current = null;
+      }, 520);
+    },
+    [wallpaperId]
+  );
+
+  const prevWallpaper = prevWallpaperId
+    ? HOME_WALLPAPERS.find((item) => item.id === prevWallpaperId) ?? null
+    : null;
+
   return (
     <div className="relative isolate flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 text-white">
-      <div className="pointer-events-none fixed inset-0 -z-10" aria-hidden="true">
+      <div
+        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
+        style={{ backgroundImage: activeWallpaper.fallbackGradient }}
+        aria-hidden="true"
+      >
+        {prevWallpaper && (
+          <img
+            key={`prev-${prevWallpaper.id}`}
+            src={prevWallpaper.src}
+            alt=""
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 h-full w-full object-cover"
+            style={{ objectPosition: prevWallpaper.objectPosition }}
+          />
+        )}
         <img
-          src="/assets/aistudio/Winter-sunrise-at-Bled-lake-with-snow-on-the-trees_eeaf670a.jpg"
+          key={activeWallpaper.id}
+          src={activeWallpaper.src}
           alt=""
-          className="h-full w-full object-cover object-center brightness-[0.58]"
+          decoding="async"
+          fetchPriority="high"
+          referrerPolicy="no-referrer"
+          className={`absolute inset-0 h-full w-full object-cover ${
+            prevWallpaper ? 'wallpaper-enter' : ''
+          }`}
+          style={{ objectPosition: activeWallpaper.objectPosition }}
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-black/58 via-black/42 to-black/62" />
+        <div
+          className={`absolute inset-0 transition-opacity duration-500 ${
+            isHome
+              ? 'bg-gradient-to-r from-black/42 via-black/10 to-transparent'
+              : 'bg-black/60'
+          }`}
+        />
+        {isHome && (
+          <div className="absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/30 to-transparent" />
+        )}
       </div>
 
       <div className="relative flex h-full w-full flex-col overflow-hidden">
@@ -349,6 +425,7 @@ export default function App() {
           tabs={browser.tabs}
           activeTabId={activeTab.id}
           mode={mode}
+          isHome={isHome}
           onSelectTab={handleSelectTab}
           onCreateTab={() => browser.createNewTab()}
           onCloseTab={browser.closeTab}
@@ -363,6 +440,7 @@ export default function App() {
           isReady={isReady}
           session={browser.session}
           mode={mode}
+          isHome={isHome}
           cookieCount={vCookieCount}
           canClearCookies={Boolean(vSessionId && vCookieCount > 0)}
           onModeChange={handleModeChange}
@@ -374,6 +452,9 @@ export default function App() {
           onGoHome={() => browser.resetTabHome(activeTab.id)}
           onRotateKey={browser.triggerKeyExchange}
           onClearCookies={() => void handleClearCookies()}
+          wallpapers={HOME_WALLPAPERS}
+          activeWallpaperId={activeWallpaper.id}
+          onSelectWallpaper={handleSelectWallpaper}
         />
 
         <div className="flex flex-1 flex-col overflow-hidden">

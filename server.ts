@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
@@ -7,6 +8,7 @@ import { BookmarksRepository } from './server/db/bookmarksRepo.ts';
 import { getDatabase } from './server/db/database.ts';
 import { HistoryRepository } from './server/db/historyRepo.ts';
 import { TabsRepository } from './server/db/tabsRepo.ts';
+import { attachWebSocketProxy } from './server/proxy/wsProxyService.ts';
 import { createBrowserProxyRouter } from './server/routes/browserProxyRoutes.ts';
 import { createCryptoRouter } from './server/routes/cryptoRoutes.ts';
 import { createProxyRouter } from './server/routes/proxyRoutes.ts';
@@ -67,7 +69,9 @@ const isMainModule =
 if (isMainModule) {
   createHorizonServer()
     .then((app) => {
-      app.listen(config.port, '0.0.0.0', () => {
+      const server = http.createServer(app);
+      attachWebSocketProxy(server);
+      server.listen(config.port, '0.0.0.0', () => {
         logger.info('server.started', {
           port: config.port,
           env: config.nodeEnv,

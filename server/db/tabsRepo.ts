@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { InMemoryDatabase, TabRow } from './database.ts';
 
 export interface PersistedTabRecord {
   id: string;
@@ -7,15 +7,6 @@ export interface PersistedTabRecord {
   position: number;
   isActive: boolean;
   updatedAt: number;
-}
-
-interface TabRow {
-  id: string;
-  title: string;
-  url: string;
-  position: number;
-  is_active: number;
-  updated_at: number;
 }
 
 function mapRow(row: TabRow): PersistedTabRecord {
@@ -30,41 +21,31 @@ function mapRow(row: TabRow): PersistedTabRecord {
 }
 
 export class TabsRepository {
-  private readonly db: Database.Database;
+  private readonly db: InMemoryDatabase;
 
-  constructor(db: Database.Database) {
+  constructor(db: InMemoryDatabase) {
     this.db = db;
   }
 
   listAll(): PersistedTabRecord[] {
-    const rows = this.db
-      .prepare('SELECT id, title, url, position, is_active, updated_at FROM tabs ORDER BY position ASC, updated_at ASC')
-      .all() as TabRow[];
+    const rows = [...this.db.tabs].sort(
+      (a, b) => a.position - b.position || a.updated_at - b.updated_at
+    );
     return rows.map(mapRow);
   }
 
-  replaceAll(tabs: Array<{ id: string; title: string; url: string; isActive: boolean }>): PersistedTabRecord[] {
+  replaceAll(
+    tabs: Array<{ id: string; title: string; url: string; isActive: boolean }>
+  ): PersistedTabRecord[] {
     const now = Date.now();
-    const clearStmt = this.db.prepare('DELETE FROM tabs');
-    const insertStmt = this.db.prepare(
-      'INSERT INTO tabs (id, title, url, position, is_active, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-
-    const tx = this.db.transaction(() => {
-      clearStmt.run();
-      tabs.slice(0, 30).forEach((tab, index) => {
-        insertStmt.run(
-          tab.id.slice(0, 80),
-          (tab.title || 'New Tab').slice(0, 240),
-          (tab.url || '').slice(0, 4096),
-          index,
-          tab.isActive ? 1 : 0,
-          now
-        );
-      });
-    });
-
-    tx();
+    this.db.tabs = tabs.slice(0, 30).map((tab, index) => ({
+      id: tab.id.slice(0, 80),
+      title: (tab.title || 'New Tab').slice(0, 240),
+      url: (tab.url || '').slice(0, 4096),
+      position: index,
+      is_active: tab.isActive ? 1 : 0,
+      updated_at: now,
+    }));
     return this.listAll();
   }
 }

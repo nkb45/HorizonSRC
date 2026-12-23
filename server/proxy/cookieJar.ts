@@ -8,6 +8,7 @@ export interface StoredCookie {
   path: string;
   secure: boolean;
   httpOnly: boolean;
+  sameSite?: 'strict' | 'lax' | 'none';
   expiresAt: number | null; // null = session cookie
   createdAt: number;
 }
@@ -126,6 +127,7 @@ export class SessionCookieJar {
       let cookiePath = defaultPathForUrl(responseUrl.pathname);
       let secure = false;
       let httpOnly = false;
+      let sameSite: 'strict' | 'lax' | 'none' | undefined;
       let expiresAt: number | null = null;
       let maxAgeProvided = false;
 
@@ -167,6 +169,11 @@ export class SessionCookieJar {
           if (Number.isFinite(parsed)) {
             expiresAt = parsed;
           }
+        } else if (attrName === 'samesite' && attrVal) {
+          const norm = attrVal.toLowerCase();
+          if (norm === 'strict' || norm === 'lax' || norm === 'none') {
+            sameSite = norm;
+          }
         }
       }
 
@@ -191,6 +198,7 @@ export class SessionCookieJar {
         path: cookiePath,
         secure,
         httpOnly,
+        ...(sameSite ? { sameSite } : {}),
         expiresAt,
         createdAt: now,
       });

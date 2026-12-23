@@ -1,73 +1,56 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import Database from 'better-sqlite3';
 import { config } from '../config.ts';
 
-let dbInstance: Database.Database | null = null;
-
-function applyMigrations(db: Database.Database): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version INTEGER PRIMARY KEY,
-      applied_at INTEGER NOT NULL
-    );
-  `);
-
-  const appliedStmt = db.prepare('SELECT version FROM schema_migrations WHERE version = ?');
-  const markStmt = db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)');
-
-  if (!appliedStmt.get(1)) {
-    const migrateV1 = db.transaction(() => {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS bookmarks (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          title TEXT NOT NULL,
-          url TEXT NOT NULL UNIQUE,
-          folder TEXT NOT NULL DEFAULT 'default',
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS history (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tab_id TEXT NOT NULL,
-          title TEXT NOT NULL,
-          url TEXT NOT NULL,
-          status_code INTEGER NOT NULL DEFAULT 200,
-          visited_at INTEGER NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_history_visited_at ON history(visited_at DESC);
-
-        CREATE TABLE IF NOT EXISTS tabs (
-          id TEXT PRIMARY KEY,
-          title TEXT NOT NULL,
-          url TEXT NOT NULL DEFAULT '',
-          position INTEGER NOT NULL DEFAULT 0,
-          is_active INTEGER NOT NULL DEFAULT 0,
-          updated_at INTEGER NOT NULL
-        );
-      `);
-      markStmt.run(1, Date.now());
-    });
-    migrateV1();
-  }
+export interface BookmarkRow {
+  id: number;
+  title: string;
+  url: string;
+  folder: string;
+  created_at: number;
+  updated_at: number;
 }
 
-export function createDatabase(sqlitePath: string = config.sqlitePath): Database.Database {
-  if (sqlitePath !== ':memory:') {
-    const dir = path.dirname(sqlitePath);
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
-  const db = new Database(sqlitePath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  applyMigrations(db);
-  return db;
+export interface HistoryRow {
+  id: number;
+  tab_id: string;
+  title: string;
+  url: string;
+  status_code: number;
+  visited_at: number;
 }
 
-export function getDatabase(): Database.Database {
+export interface TabRow {
+  id: string;
+  title: string;
+  url: string;
+  position: number;
+  is_active: number;
+  updated_at: number;
+}
+
+export interface InMemoryDatabase {
+  bookmarks: Map<number, BookmarkRow>;
+  bookmarksByUrl: Map<string, number>;
+  history: Map<number, HistoryRow>;
+  tabs: TabRow[];
+  nextBookmarkId: number;
+  nextHistoryId: number;
+}
+
+let dbInstance: InMemoryDatabase | null = null;
+
+export function createDatabase(_sqlitePath: string = config.sqlitePath): InMemoryDatabase {
+  // In-memory replacement for better-sqlite3 (ephemeral container; no native compilation)
+  return {
+    bookmarks: new Map<number, BookmarkRow>(),
+    bookmarksByUrl: new Map<string, number>(),
+    history: new Map<number, HistoryRow>(),
+    tabs: [],
+    nextBookmarkId: 1,
+    nextHistoryId: 1,
+  };
+}
+
+export function getDatabase(): InMemoryDatabase {
   if (!dbInstance) {
     dbInstance = createDatabase();
   }

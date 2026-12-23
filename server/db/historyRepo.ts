@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { HistoryRow, InMemoryDatabase } from './database.ts';
 
 export interface HistoryRecord {
   id: number;
@@ -7,15 +7,6 @@ export interface HistoryRecord {
   url: string;
   statusCode: number;
   visitedAt: number;
-}
-
-interface HistoryRow {
-  id: number;
-  tab_id: string;
-  title: string;
-  url: string;
-  status_code: number;
-  visited_at: number;
 }
 
 function mapRow(row: HistoryRow): HistoryRecord {
@@ -30,19 +21,17 @@ function mapRow(row: HistoryRow): HistoryRecord {
 }
 
 export class HistoryRepository {
-  private readonly db: Database.Database;
+  private readonly db: InMemoryDatabase;
 
-  constructor(db: Database.Database) {
+  constructor(db: InMemoryDatabase) {
     this.db = db;
   }
 
   listRecent(limit: number = 100): HistoryRecord[] {
     const safeLimit = Math.max(1, Math.min(500, limit));
-    const rows = this.db
-      .prepare(
-        'SELECT id, tab_id, title, url, status_code, visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT ?'
-      )
-      .all(safeLimit) as HistoryRow[];
+    const rows = Array.from(this.db.history.values())
+      .sort((a, b) => b.visited_at - a.visited_at || b.id - a.id)
+      .slice(0, safeLimit);
     return rows.map(mapRow);
   }
 
@@ -51,26 +40,24 @@ export class HistoryRepository {
     const cleanTitle = title.trim().slice(0, 240) || url;
     const cleanTabId = tabId.trim().slice(0, 80) || 'default';
 
-    const info = this.db
-      .prepare(
-        'INSERT INTO history (tab_id, title, url, status_code, visited_at) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run(cleanTabId, cleanTitle, url, statusCode, now);
-
-    const row = this.db
-      .prepare(
-        'SELECT id, tab_id, title, url, status_code, visited_at FROM history WHERE id = ?'
-      )
-      .get(info.lastInsertRowid) as HistoryRow;
+    const id = this.db.nextHistoryId++;
+    const row: HistoryRow = {
+      id,
+      tab_id: cleanTabId,
+      title: cleanTitle,
+      url,
+      status_code: statusCode,
+      visited_at: now,
+    };
+    this.db.history.set(id, row);
     return mapRow(row);
   }
 
   deleteById(id: number): boolean {
-    const info = this.db.prepare('DELETE FROM history WHERE id = ?').run(id);
-    return info.changes > 0;
+    return this.db.history.delete(id);
   }
 
   clearAll(): void {
-    this.db.prepare('DELETE FROM history').run();
+    this.db.history.clear();
   }
 }

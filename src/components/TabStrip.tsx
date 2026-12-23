@@ -7,6 +7,7 @@ interface TabStripProps {
   tabs: BrowserTab[];
   activeTabId: string;
   mode: ProxyMode;
+  isHome?: boolean;
   onSelectTab: (id: string) => void;
   onCreateTab: () => void;
   onCloseTab: (id: string) => void;
@@ -16,42 +17,45 @@ export function TabStrip({
   tabs,
   activeTabId,
   mode,
+  isHome = false,
   onSelectTab,
   onCreateTab,
   onCloseTab,
 }: TabStripProps) {
   return (
     <div
-      className="flex h-7 shrink-0 items-end gap-1 border-b border-white/[0.12] bg-neutral-950/42 px-1.5 backdrop-blur-2xl backdrop-saturate-150"
+      className={`flex h-7 shrink-0 items-end gap-1 border-b px-1.5 transition-colors duration-300 ${
+        isHome
+          ? 'border-white/[0.06] bg-neutral-950/18 backdrop-blur-md backdrop-saturate-125'
+          : 'border-white/[0.12] bg-neutral-950/42 backdrop-blur-2xl backdrop-saturate-150'
+      }`}
       role="tablist"
       aria-label="Browser tabs"
     >
       <div className="flex h-full min-w-0 flex-1 items-end gap-1 overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
-          const tabMode = tab.proxyMode ?? mode;
-          const accentClass = tabMode === 'browser' ? 'bg-cyan-300/85' : 'bg-white/75';
           return (
             <div
               key={tab.id}
               className={`group relative flex max-w-[200px] min-w-[84px] shrink-0 items-center px-2 text-[11px] transition-colors ${
                 isActive
-                  ? 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.16] bg-neutral-950/58 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-                  : 'mb-[2px] h-5.5 rounded-[2px] text-white/58 hover:bg-white/[0.08] hover:text-white/90'
+                  ? isHome
+                    ? 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.12] bg-neutral-950/32 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                    : 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.16] bg-neutral-950/58 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                  : 'mb-[2px] h-5.5 rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
               {isActive && (
                 <span
                   aria-hidden="true"
-                  className={`pointer-events-none absolute right-0 top-0 left-0 h-[1.5px] ${accentClass}`}
+                  className="pointer-events-none absolute right-0 top-0 left-0 h-[1.5px] bg-white/75"
                 />
               )}
               {tab.isLoading && (
                 <Loader2
                   aria-hidden="true"
-                  className={`mr-1.5 h-2.5 w-2.5 shrink-0 animate-spin ${
-                    tabMode === 'browser' ? 'text-cyan-300/90' : 'text-white/70'
-                  }`}
+                  className="mr-1.5 h-2.5 w-2.5 shrink-0 animate-spin text-white/70"
                 />
               )}
               <button

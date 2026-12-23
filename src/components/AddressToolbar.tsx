@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type { FormEvent } from 'react';
 import type { ProxyMode, SessionState } from '../core/types';
+import type { HomeWallpaper } from '../core/wallpapers';
 import { SettingsPopover } from './SettingsPopover';
 
 interface AddressToolbarProps {
@@ -19,17 +20,21 @@ interface AddressToolbarProps {
   isReady: boolean;
   session: SessionState;
   mode: ProxyMode;
+  isHome?: boolean;
   cookieCount: number;
   canClearCookies: boolean;
   onModeChange: (mode: ProxyMode) => void;
   onUrlInputChange: (value: string) => void;
-  onSubmitUrl: (rawUrl: string) => void;
+  onSubmitUrl: (rawUrl: string, overrideMode?: ProxyMode) => void;
   onGoBack: () => void;
   onGoForward: () => void;
   onReload: () => void;
   onGoHome: () => void;
   onRotateKey: () => void;
   onClearCookies: () => void;
+  wallpapers?: HomeWallpaper[];
+  activeWallpaperId?: string;
+  onSelectWallpaper?: (id: string) => void;
 }
 
 const iconButtonClass =
@@ -44,6 +49,7 @@ export function AddressToolbar({
   isReady,
   session,
   mode,
+  isHome = false,
   cookieCount,
   canClearCookies,
   onModeChange,
@@ -55,6 +61,9 @@ export function AddressToolbar({
   onGoHome,
   onRotateKey,
   onClearCookies,
+  wallpapers,
+  activeWallpaperId,
+  onSelectWallpaper,
 }: AddressToolbarProps) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -70,13 +79,16 @@ export function AddressToolbar({
           ? session.error || 'Connection error — click to retry'
           : 'Connecting...';
 
-  const urlBarFocusClass =
-    mode === 'browser'
-      ? 'focus-within:border-cyan-300/45 focus-within:bg-black/52'
-      : 'focus-within:border-white/40 focus-within:bg-black/50';
+  const urlBarFocusClass = 'focus-within:border-white/40 focus-within:bg-black/50';
 
   return (
-    <header className="relative flex h-9 shrink-0 items-center gap-0.5 border-b border-white/[0.12] bg-neutral-950/48 px-1 shadow-[0_6px_24px_rgba(0,0,0,0.32)] backdrop-blur-2xl backdrop-saturate-150 sm:gap-1 sm:px-2">
+    <header
+      className={`relative flex h-9 shrink-0 items-center gap-0.5 border-b px-1 transition-colors duration-300 sm:gap-1 sm:px-2 ${
+        isHome
+          ? 'border-white/[0.06] bg-neutral-950/16 backdrop-blur-md backdrop-saturate-125'
+          : 'border-white/[0.12] bg-neutral-950/48 shadow-[0_6px_24px_rgba(0,0,0,0.32)] backdrop-blur-2xl backdrop-saturate-150'
+      }`}
+    >
       <nav aria-label="Navigation" className="flex shrink-0 items-center gap-0 sm:gap-0.5">
         <button
           type="button"
@@ -142,7 +154,7 @@ export function AddressToolbar({
           </button>
         ) : (
           <span
-            className="flex h-5 shrink-0 items-center px-1 text-cyan-300/90"
+            className="flex h-5 shrink-0 items-center px-1 text-white/75"
             title={sessionTitle}
           >
             <Lock className="h-3 w-3" aria-hidden="true" />
@@ -157,6 +169,13 @@ export function AddressToolbar({
           type="text"
           value={urlInput}
           onChange={(e) => onUrlInputChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              if (!urlInput.trim()) return;
+              onSubmitUrl(urlInput, 'html');
+            }
+          }}
           placeholder="Search or URL"
           autoComplete="off"
           spellCheck={false}
@@ -181,6 +200,9 @@ export function AddressToolbar({
         canClearCookies={canClearCookies}
         onClearCookies={onClearCookies}
         onRotateKey={onRotateKey}
+        wallpapers={wallpapers}
+        activeWallpaperId={activeWallpaperId}
+        onSelectWallpaper={onSelectWallpaper}
       />
 
       {isLoading && (
@@ -188,11 +210,7 @@ export function AddressToolbar({
           className="pointer-events-none absolute right-0 bottom-0 left-0 h-[1.5px] overflow-hidden bg-white/[0.08]"
           aria-hidden="true"
         >
-          <div
-            className={`horizon-progress-bar h-full w-1/3 ${
-              mode === 'browser' ? 'bg-cyan-300/90' : 'bg-white/85'
-            }`}
-          />
+          <div className="horizon-progress-bar h-full w-1/3 bg-white/85" />
         </div>
       )}
     </header>

@@ -61,3 +61,44 @@ export async function requestEncryptedBrowserUrl(
     proxySrc: data.proxySrc,
   };
 }
+
+export interface BrowserDiagnosticsEntry {
+  id: number;
+  ts: string;
+  kind: string;
+  method: string;
+  originalUrl: string;
+  proxiedUrl: string;
+  statusCode: number;
+  contentType: string;
+  durationMs: number;
+  bytes: number;
+  streamed: boolean;
+  ok: boolean;
+  errorType?: string;
+}
+
+export interface BrowserDiagnosticsSnapshot {
+  stats: {
+    totalRequests: number;
+    failedRequests: number;
+    cacheHits: number;
+    activeHttpRequests: number;
+    activeStreams: number;
+    activeSse: number;
+    activeWs: number;
+    bufferedEntries: number;
+  };
+  entries: BrowserDiagnosticsEntry[];
+}
+
+export async function getBrowserDiagnostics(
+  sessionId: string
+): Promise<BrowserDiagnosticsSnapshot | null> {
+  const res = await fetch(
+    `/api/browser/diagnostics?bsid=${encodeURIComponent(sessionId)}`,
+    { method: 'GET' }
+  );
+  if (!res.ok) return null;
+  return (await res.json()) as BrowserDiagnosticsSnapshot;
+}

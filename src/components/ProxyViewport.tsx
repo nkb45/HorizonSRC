@@ -1,6 +1,7 @@
 import { AlertCircle, CornerDownLeft, Lock, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import type { BrowserTab, ProxyMode } from '../core/types';
+import { HomeInfoDialog } from './HomeInfoDialog';
 
 interface ProxyViewportProps {
   tabs: BrowserTab[];
@@ -10,7 +11,7 @@ interface ProxyViewportProps {
   statusMessage: string | null;
   sessionError: string | null;
   registerTabIframe: (tabId: string, el: HTMLIFrameElement | null) => void;
-  onQuickNavigate: (url: string) => void;
+  onQuickNavigate: (url: string, overrideMode?: ProxyMode) => void;
   onIframeLoad?: (tabId: string) => void;
   onDismissTabError?: (tabId: string) => void;
   onDismissSessionError?: () => void;
@@ -32,6 +33,7 @@ export function ProxyViewport({
   onDismissSessionError,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
+  const [infoOpen, setInfoOpen] = useState(false);
 
   const handleHomeSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -41,9 +43,7 @@ export function ProxyViewport({
   };
 
   const homeFocusClass =
-    mode === 'browser'
-      ? 'focus-within:border-cyan-300/50 focus-within:bg-neutral-950/60 focus-within:shadow-[0_14px_44px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(165,243,252,0.28)]'
-      : 'focus-within:border-white/42 focus-within:bg-neutral-950/58 focus-within:shadow-[0_14px_44px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.28)]';
+    'focus-within:border-white/48 focus-within:bg-neutral-950/46 focus-within:shadow-[0_18px_52px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.32)]';
 
   return (
     <main className="relative flex flex-1 flex-col overflow-hidden bg-transparent">
@@ -93,10 +93,10 @@ export function ProxyViewport({
 
       {!activeTab.proxySrc ? (
         <div className="flex flex-1 flex-col items-start justify-center px-6 pb-20 sm:px-14 md:px-20">
-          <div className="flex w-full max-w-lg flex-col items-start">
+          <div className="flex w-full max-w-[520px] flex-col items-start">
             <h1 className="sr-only">Horizon Client</h1>
             <div
-              className="relative aspect-[1160/147] w-[250px] overflow-hidden drop-shadow-[0_2px_14px_rgba(0,0,0,0.45)] sm:w-[320px]"
+              className="relative aspect-[1160/147] w-[240px] overflow-hidden drop-shadow-[0_4px_22px_rgba(0,0,0,0.58)] sm:w-[310px]"
               aria-hidden="true"
             >
               <img
@@ -108,14 +108,9 @@ export function ProxyViewport({
 
             <form
               onSubmit={handleHomeSubmit}
-              className={`mt-6 flex h-12 w-full items-center rounded-[4px] border border-white/[0.18] bg-neutral-950/42 px-3 shadow-[0_12px_40px_rgba(0,0,0,0.48),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-2xl backdrop-saturate-150 transition-all ${homeFocusClass}`}
+              className={`mt-6 flex h-12.5 w-full items-center rounded-xl border border-white/24 bg-neutral-950/38 px-3.5 shadow-[0_14px_44px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl backdrop-saturate-150 transition-all ${homeFocusClass}`}
             >
-              <Lock
-                className={`h-4 w-4 shrink-0 ${
-                  mode === 'browser' ? 'text-cyan-300/90' : 'text-white/75'
-                }`}
-                aria-hidden="true"
-              />
+              <Lock className="h-4 w-4 shrink-0 text-white/85" aria-hidden="true" />
               <label htmlFor="horizon-home-url-input" className="sr-only">
                 Search or enter URL
               </label>
@@ -124,28 +119,50 @@ export function ProxyViewport({
                 type="text"
                 value={homeUrl}
                 onChange={(e) => setHomeUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (!homeUrl.trim()) return;
+                    onQuickNavigate(homeUrl, 'html');
+                    setHomeUrl('');
+                  }
+                }}
                 placeholder="Search or URL"
                 autoComplete="off"
                 spellCheck={false}
-                className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/58 focus:outline-none"
+                className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/68 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={!isReady}
                 aria-label="Open URL"
                 title="Go"
-                className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-white/80 hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/85 hover:bg-white/16 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-30"
               >
                 <CornerDownLeft className="h-4 w-4" />
               </button>
             </form>
 
             {statusMessage && (
-              <p className="mt-4 pl-0.5 text-xs text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]">
+              <p className="mt-4 pl-0.5 text-xs tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
                 {statusMessage}
               </p>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setInfoOpen(true)}
+            className="absolute right-6 bottom-5 cursor-pointer px-1 py-0.5 text-[12px] tracking-[0.04em] text-white/70 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 sm:right-9 sm:bottom-7"
+          >
+            info
+          </button>
+
+          <HomeInfoDialog
+            open={infoOpen}
+            initialMode={mode}
+            onClose={() => setInfoOpen(false)}
+          />
         </div>
       ) : null}
 
@@ -159,7 +176,7 @@ export function ProxyViewport({
             src={tab.proxySrc}
             title={`Proxied content: ${tab.title}`}
             // Privilege separation: omit allow-same-origin and allow-top-navigation
-            sandbox="allow-forms allow-scripts"
+            sandbox="allow-forms allow-scripts allow-downloads"
             referrerPolicy="no-referrer"
             onLoad={onIframeLoad ? () => onIframeLoad(tab.id) : undefined}
             className={`h-full w-full flex-1 border-0 bg-white ${isActive ? 'block' : 'hidden'}`}

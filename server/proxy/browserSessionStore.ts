@@ -42,6 +42,11 @@ export class BrowserSessionStore {
   ) {
     this.masterSecret = loadMasterSecret(masterSecretRaw);
     this.sessionTtlMs = sessionTtlMs;
+    const sweepIntervalMs = Math.min(Math.max(30_000, Math.floor(sessionTtlMs / 4)), 5 * 60 * 1000);
+    const timer = setInterval(() => this.pruneExpired(), sweepIntervalMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
   }
 
   private deriveSessionKey(sessionId: string): Buffer {

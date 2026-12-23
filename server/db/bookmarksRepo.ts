@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { BookmarkRow, InMemoryDatabase } from './database.ts';
 
 export interface BookmarkRecord {
   id: number;
@@ -7,15 +7,6 @@ export interface BookmarkRecord {
   folder: string;
   createdAt: number;
   updatedAt: number;
-}
-
-interface BookmarkRow {
-  id: number;
-  title: string;
-  url: string;
-  folder: string;
-  created_at: number;
-  updated_at: number;
 }
 
 function mapRow(row: BookmarkRow): BookmarkRecord {
@@ -30,16 +21,16 @@ function mapRow(row: BookmarkRow): BookmarkRecord {
 }
 
 export class BookmarksRepository {
-  private readonly db: Database.Database;
+  private readonly db: InMemoryDatabase;
 
-  constructor(db: Database.Database) {
+  constructor(db: InMemoryDatabase) {
     this.db = db;
   }
 
   listAll(): BookmarkRecord[] {
-    const rows = this.db
-      .prepare('SELECT id, title, url, folder, created_at, updated_at FROM bookmarks ORDER BY updated_at DESC, id DESC')
-      .all() as BookmarkRow[];
+    const rows = Array.from(this.db.bookmarks.values()).sort(
+      (a, b) => b.updated_at - a.updated_at || b.id - a.id
+    );
     return rows.map(mapRow);
   }
 
@@ -48,30 +39,47 @@ export class BookmarksRepository {
     const cleanTitle = title.trim().slice(0, 240) || url;
     const cleanFolder = folder.trim().slice(0, 64) || 'default';
 
-    this.db
-      .prepare(
-        `INSERT INTO bookmarks (title, url, folder, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(url) DO UPDATE SET
-           title = excluded.title,
-           folder = excluded.folder,
-           updated_at = excluded.updated_at`
-      )
-      .run(cleanTitle, url, cleanFolder, now, now);
+    const existingId = this.db.bookmarksByUrl.get(url);
+    if (existingId !== undefined) {
+      const existing = this.db.bookmarks.get(existingId);
+      if (existing) {
+        const updated: BookmarkRow = {
+          ...existing,
+          title: cleanTitle,
+          folder: cleanFolder,
+          updated_at: now,
+        };
+        this.db.bookmarks.set(existingId, updated);
+        return mapRow(updated);
+      }
+    }
 
-    const row = this.db
-      .prepare('SELECT id, title, url, folder, created_at, updated_at FROM bookmarks WHERE url = ?')
-      .get(url) as BookmarkRow;
+    const id = this.db.nextBookmarkId++;
+    const row: BookmarkRow = {
+      id,
+      title: cleanTitle,
+      url,
+      folder: cleanFolder,
+      created_at: now,
+      updated_at: now,
+    };
+    this.db.bookmarks.set(id, row);
+    this.db.bookmarksByUrl.set(url, id);
     return mapRow(row);
   }
 
   deleteById(id: number): boolean {
-    const info = this.db.prepare('DELETE FROM bookmarks WHERE id = ?').run(id);
-    return info.changes > 0;
+    const existing = this.db.bookmarks.get(id);
+    if (!existing) return false;
+    this.db.bookmarks.delete(id);
+    this.db.bookmarksByUrl.delete(existing.url);
+    return true;
   }
 
   deleteByUrl(url: string): boolean {
-    const info = this.db.prepare('DELETE FROM bookmarks WHERE url = ?').run(url);
-    return info.changes > 0;
+    const id = this.db.bookmarksByUrl.get(url);
+    if (id === undefined) return false;
+    this.db.bookmarksByUrl.delete(url);
+    return this.db.bookmarks.delete(id);
   }
 }

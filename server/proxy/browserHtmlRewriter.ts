@@ -1,5 +1,11 @@
 import * as cheerio from 'cheerio';
-import { resolveSafeUrl, rewriteCssUrls } from './cssRewriter.ts';
+import {
+  isAlreadyProxiedPath,
+  resolveSafeUrl,
+  rewriteCssUrls,
+  rewriteUrlPreservingFragment,
+} from './cssRewriter.ts';
+import { rewriteJavaScriptAst } from './jsRewriter.ts';
 
 export interface BrowserHtmlRewriteOptions {
   baseUrl: string;
@@ -39,22 +45,64 @@ function buildBrowserAssetUrl(sessionId: string, encryptedToken: string): string
   return `/browser/asset?${params.toString()}`;
 }
 
+function buildBrowserDownloadUrl(sessionId: string, encryptedToken: string): string {
+  const params = new URLSearchParams({ bsid: sessionId, u: encryptedToken });
+  return `/browser/download?${params.toString()}`;
+}
+
+/**
+ * Splits srcset carefully so URLs containing commas (e.g., data URIs or CDN resize params)
+ * are preserved intact.
+ */
+function splitSrcsetCandidates(srcset: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  const len = srcset.length;
+
+  while (i < len) {
+    while (i < len && /[\s,]/.test(srcset[i])) i++;
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !/\s/.test(srcset[i])) i++;
+    let url = srcset.slice(urlStart, i);
+
+    // Trailing comma without descriptor means end of candidate
+    if (url.endsWith(',')) {
+      url = url.replace(/,+$/, '');
+      if (url) out.push(url);
+      continue;
+    }
+
+    while (i < len && /\s/.test(srcset[i])) i++;
+    const descStart = i;
+    while (i < len && srcset[i] !== ',') i++;
+    const desc = srcset.slice(descStart, i).trim();
+    if (i < len && srcset[i] === ',') i++;
+
+    out.push(desc ? `${url} ${desc}` : url);
+  }
+  return out;
+}
+
 function rewriteSrcset(
   srcset: string,
   effectiveBaseUrl: string,
   rewriteAsset: (resolvedUrl: string) => string
 ): string {
-  return srcset
-    .split(',')
+  return splitSrcsetCandidates(srcset)
     .map((candidate) => {
       const trimmed = candidate.trim();
       if (!trimmed) return '';
-      const parts = trimmed.split(/\s+/);
-      const rawUrl = parts[0];
-      const descriptor = parts.slice(1).join(' ');
+      const firstSpace = trimmed.search(/\s/);
+      const rawUrl = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+      const descriptor = firstSpace === -1 ? '' : trimmed.slice(firstSpace + 1).trim();
+      if (isAlreadyProxiedPath(rawUrl)) return trimmed;
       const resolved = resolveSafeUrl(rawUrl, effectiveBaseUrl);
       if (!resolved) return '';
-      const proxied = resolved.startsWith('data:') ? resolved : rewriteAsset(resolved);
+      const proxied = resolved.startsWith('data:')
+        ? resolved
+        : rewriteUrlPreservingFragment(resolved, rewriteAsset);
       return descriptor ? `${proxied} ${descriptor}` : proxied;
     })
     .filter(Boolean)
@@ -77,26 +125,39 @@ function buildRuntimeShimScript(cfg: {
   proxyOrigin: string;
 }): string {
   const cfgJson = safeJsonForInlineScript(cfg);
-  return `<script>(function(){
+  return `<script data-horizon-shim="1">(function(){
+  if (window.__horizonShimInstalled) return;
+  window.__horizonShimInstalled = true;
   try {
     var CFG = ${cfgJson};
-    var PROXY_REQ_URL = (CFG.proxyOrigin || '') + '/browser/request';
+    var ORIGIN = CFG.proxyOrigin || '';
+    var PROXY_FETCH_URL = ORIGIN + '/browser/fetch';
+    var PROXY_RESOLVE_URL = ORIGIN + '/browser/resolve';
+    var PROXY_EVENTS_URL = ORIGIN + '/browser/events';
+    var PROXY_WS_ORIGIN = ORIGIN ? ORIGIN.replace(/^http/i, 'ws') : '';
     var origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
     var OrigXHR = window.XMLHttpRequest;
+    var OrigWS = window.WebSocket;
+    var OrigES = window.EventSource;
+    var OrigSetAttr = Element.prototype.setAttribute;
+    var OrigSetAttrNS = Element.prototype.setAttributeNS;
+    var rewrittenNodes = typeof WeakSet === 'function' ? new WeakSet() : null;
 
     function isProxyPath(urlStr) {
       if (!urlStr) return true;
-      if (urlStr.indexOf('/browser/') === 0) return true;
-      if (CFG.proxyOrigin && urlStr.indexOf(CFG.proxyOrigin + '/browser/') === 0) return true;
+      var s = String(urlStr);
+      if (s.indexOf('/browser/') === 0 || s.indexOf('/proxy/') === 0) return true;
+      if (ORIGIN && (s.indexOf(ORIGIN + '/browser/') === 0 || s.indexOf(ORIGIN + '/proxy/') === 0)) return true;
+      if (PROXY_WS_ORIGIN && s.indexOf(PROXY_WS_ORIGIN + '/browser/ws') === 0) return true;
       return false;
     }
 
     function resolveUpstream(raw) {
       try {
-        if (!raw) return null;
+        if (raw == null) return null;
         var s = String(raw).trim();
         if (!s || s.charAt(0) === '#') return null;
-        if (/^(javascript|vbscript|data|blob|about|mailto|tel):/i.test(s)) return null;
+        if (/^(javascript|vbscript|data|blob|about|mailto|tel|sms):/i.test(s)) return null;
         if (isProxyPath(s)) return null;
         var abs = new URL(s, CFG.baseUrl).toString();
         if (/^https?:\\/\\//i.test(abs)) return abs;
@@ -104,120 +165,263 @@ function buildRuntimeShimScript(cfg: {
       return null;
     }
 
+    function resolveWsUpstream(raw) {
+      try {
+        if (!raw) return null;
+        var s = String(raw).trim();
+        if (!s || isProxyPath(s)) return null;
+        var base = CFG.baseUrl.replace(/^http/i, 'ws');
+        var abs = new URL(s, base).toString();
+        if (/^https?:\\/\\//i.test(abs)) abs = abs.replace(/^http/i, 'ws');
+        if (/^wss?:\\/\\//i.test(abs)) return abs;
+      } catch (_e) {}
+      return null;
+    }
+
+    function makeResolveUrl(kind, rawUrl) {
+      var abs = resolveUpstream(rawUrl);
+      if (!abs) return rawUrl;
+      var hashIdx = abs.indexOf('#');
+      var basePart = hashIdx === -1 ? abs : abs.slice(0, hashIdx);
+      var fragPart = hashIdx === -1 ? '' : abs.slice(hashIdx);
+      var sep = PROXY_RESOLVE_URL + '?bsid=' + encodeURIComponent(CFG.sessionId) +
+        '&kind=' + encodeURIComponent(kind) +
+        '&url=' + encodeURIComponent(basePart);
+      if (kind === 'page' && CFG.tabId) sep += '&btab=' + encodeURIComponent(CFG.tabId);
+      return sep + fragPart;
+    }
+
+    function makeWsProxyUrl(rawUrl) {
+      var abs = resolveWsUpstream(rawUrl);
+      if (!abs || !PROXY_WS_ORIGIN) return null;
+      return PROXY_WS_ORIGIN + '/browser/ws?bsid=' + encodeURIComponent(CFG.sessionId) +
+        '&url=' + encodeURIComponent(abs);
+    }
+
+    function makeEventSourceProxyUrl(rawUrl, lastEventId) {
+      var abs = resolveUpstream(rawUrl);
+      if (!abs) return null;
+      var out = PROXY_EVENTS_URL + '?bsid=' + encodeURIComponent(CFG.sessionId) +
+        '&url=' + encodeURIComponent(abs);
+      if (lastEventId) out += '&lastEventId=' + encodeURIComponent(lastEventId);
+      return out;
+    }
+
     function postParent(payload) {
       try { window.parent.postMessage(payload, '*'); } catch (_e) {}
     }
 
-    function bytesToBase64(bytes) {
-      var bin = '';
-      var chunk = 0x8000;
-      for (var i = 0; i < bytes.length; i += chunk) {
-        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    window.__horizonRewriteAssetUrl = function(raw) {
+      if (typeof raw !== 'string') return raw;
+      return makeResolveUrl('asset', raw);
+    };
+    window.__horizonNavAssign = function(raw) {
+      var abs = resolveUpstream(raw);
+      if (abs) postParent({ type: 'HORIZON_BROWSER_NAV_REQUEST', tabId: CFG.tabId, url: abs });
+      else if (typeof raw === 'string' && raw.charAt(0) === '#') {
+        try { window.location.hash = raw; } catch (_e) {}
       }
-      return btoa(bin);
-    }
-
-    function base64ToBytes(b64) {
-      if (!b64) return new Uint8Array(0);
-      var bin = atob(b64);
-      var out = new Uint8Array(bin.length);
-      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
-    }
-
-    function encodeBody(body) {
-      if (body == null) return Promise.resolve({ bodyBase64: '', contentType: '' });
-      if (typeof body === 'string') {
-        return Promise.resolve({
-          bodyBase64: bytesToBase64(new TextEncoder().encode(body)),
-          contentType: 'text/plain;charset=UTF-8'
-        });
-      }
-      if (body instanceof URLSearchParams) {
-        return Promise.resolve({
-          bodyBase64: bytesToBase64(new TextEncoder().encode(body.toString())),
-          contentType: 'application/x-www-form-urlencoded;charset=UTF-8'
-        });
-      }
-      if (body instanceof ArrayBuffer) {
-        return Promise.resolve({ bodyBase64: bytesToBase64(new Uint8Array(body)), contentType: '' });
-      }
-      if (ArrayBuffer.isView(body)) {
-        return Promise.resolve({
-          bodyBase64: bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)),
-          contentType: ''
-        });
-      }
-      if (typeof Blob !== 'undefined' && body instanceof Blob) {
-        return body.arrayBuffer().then(function(buf){
-          return { bodyBase64: bytesToBase64(new Uint8Array(buf)), contentType: body.type || '' };
-        });
-      }
-      return Promise.resolve({
-        bodyBase64: bytesToBase64(new TextEncoder().encode(String(body))),
-        contentType: 'text/plain;charset=UTF-8'
-      });
-    }
+      return abs;
+    };
+    window.__horizonNavReplace = function(raw) {
+      var abs = resolveUpstream(raw);
+      if (abs) postParent({ type: 'HORIZON_BROWSER_NAV_REQUEST', tabId: CFG.tabId, url: abs, replace: true });
+      return abs;
+    };
 
     function headersToObj(hdrs) {
       var out = {};
       if (!hdrs) return out;
-      if (typeof Headers !== 'undefined' && hdrs instanceof Headers) {
-        hdrs.forEach(function(v, k){ out[k] = v; });
-      } else if (Array.isArray(hdrs)) {
-        hdrs.forEach(function(pair){ if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]); });
-      } else if (typeof hdrs === 'object') {
-        Object.keys(hdrs).forEach(function(k){ out[k] = String(hdrs[k]); });
-      }
+      try {
+        if (typeof Headers !== 'undefined' && hdrs instanceof Headers) {
+          hdrs.forEach(function(v, k){ out[k] = v; });
+        } else if (Array.isArray(hdrs)) {
+          for (var i = 0; i < hdrs.length; i++) {
+            var p = hdrs[i];
+            if (p && p.length >= 2) out[String(p[0])] = String(p[1]);
+          }
+        } else if (typeof hdrs === 'object') {
+          var keys = Object.keys(hdrs);
+          for (var j = 0; j < keys.length; j++) out[keys[j]] = String(hdrs[keys[j]]);
+        }
+      } catch (_e) {}
       return out;
     }
 
-    // 1. Intercept window.fetch -> route via backend /browser/request
+    function mergeHeaders(baseObj, overrideObj) {
+      var out = {};
+      var lowerMap = {};
+      function addAll(src) {
+        var ks = Object.keys(src || {});
+        for (var i = 0; i < ks.length; i++) {
+          var k = ks[i];
+          var l = k.toLowerCase();
+          if (lowerMap[l]) delete out[lowerMap[l]];
+          lowerMap[l] = k;
+          out[k] = src[k];
+        }
+      }
+      addAll(baseObj);
+      addAll(overrideObj);
+      return out;
+    }
+
+    function encodeFetchMetaHeader(val) {
+      return encodeURIComponent(JSON.stringify(val));
+    }
+
+    function decodeProxyHeaders(raw) {
+      if (!raw) return {};
+      try { return JSON.parse(decodeURIComponent(raw)); } catch (_e) {}
+      try { return JSON.parse(raw); } catch (_e) {}
+      return {};
+    }
+
+    function isNoBodyStatus(status) {
+      return status === 101 || status === 204 || status === 205 || status === 304;
+    }
+
+    function prepareRawBody(body, headersObj) {
+      if (body == null) return Promise.resolve({ body: undefined, headers: headersObj });
+      var hasCT = Object.keys(headersObj).some(function(k){ return k.toLowerCase() === 'content-type'; });
+      if (typeof FormData !== 'undefined' && body instanceof FormData) {
+        // Let the browser generate multipart/form-data boundary natively
+        Object.keys(headersObj).forEach(function(k){
+          if (k.toLowerCase() === 'content-type') delete headersObj[k];
+        });
+        return Promise.resolve({ body: body, headers: headersObj });
+      }
+      if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+        if (!hasCT) headersObj['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+        return Promise.resolve({ body: body.toString(), headers: headersObj });
+      }
+      if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        if (!hasCT && body.type) headersObj['Content-Type'] = body.type;
+        return Promise.resolve({ body: body, headers: headersObj });
+      }
+      if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+        return Promise.resolve({ body: body, headers: headersObj });
+      }
+      if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+        return new Response(body).arrayBuffer().then(function(buf){
+          return { body: buf, headers: headersObj };
+        });
+      }
+      if (typeof body === 'string') {
+        if (!hasCT) headersObj['Content-Type'] = 'text/plain;charset=UTF-8';
+        return Promise.resolve({ body: body, headers: headersObj });
+      }
+      if (!hasCT) headersObj['Content-Type'] = 'text/plain;charset=UTF-8';
+      return Promise.resolve({ body: String(body), headers: headersObj });
+    }
+
+    function executeProxyFetch(absUrl, method, headersObj, rawBody, signal) {
+      var upperMethod = String(method || 'GET').toUpperCase();
+      var sendBody = upperMethod === 'GET' || upperMethod === 'HEAD' ? undefined : rawBody;
+      return prepareRawBody(sendBody, mergeHeaders({}, headersObj)).then(function(prepared){
+        var proxyHeaders = {
+          'X-Horizon-Session': CFG.sessionId,
+          'X-Horizon-Url': absUrl,
+          'X-Horizon-Method': upperMethod,
+          'X-Horizon-Headers': encodeFetchMetaHeader(prepared.headers),
+        };
+        if (prepared.body !== undefined && !(typeof FormData !== 'undefined' && prepared.body instanceof FormData)) {
+          proxyHeaders['Content-Type'] = 'application/octet-stream';
+        }
+        var fetchInit = {
+          method: 'POST',
+          headers: proxyHeaders,
+          signal: signal,
+        };
+        if (prepared.body !== undefined) {
+          fetchInit.body = prepared.body;
+        }
+        return origFetch(PROXY_FETCH_URL, fetchInit);
+      }).then(function(transportRes){
+        if (transportRes.headers.get('X-Horizon-Proxy-Error') === '1') {
+          return transportRes.json().catch(function(){ return { error: 'Proxy fetch failed' }; }).then(function(errObj){
+            throw new TypeError((errObj && errObj.error) || 'Proxy fetch failed');
+          });
+        }
+        var status = Number.parseInt(transportRes.headers.get('X-Horizon-Status') || String(transportRes.status || 200), 10);
+        var statusText = transportRes.headers.get('X-Horizon-Status-Text') || '';
+        var finalUrl = transportRes.headers.get('X-Horizon-Final-Url') || absUrl;
+        var decodedHdrs = decodeProxyHeaders(transportRes.headers.get('X-Horizon-Headers'));
+        return {
+          transportRes: transportRes,
+          status: status,
+          statusText: statusText,
+          finalUrl: finalUrl,
+          headers: decodedHdrs,
+          noBody: upperMethod === 'HEAD' || isNoBodyStatus(status),
+        };
+      });
+    }
+
+    // 1. Intercept window.fetch -> binary streaming /browser/fetch (no Base64 overhead)
     if (origFetch) {
       window.fetch = function(input, init) {
-        var rawUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        var isReqObj = typeof Request !== 'undefined' && input instanceof Request;
+        var rawUrl = isReqObj ? input.url : (typeof input === 'string' ? input : (input && input.href ? input.href : String(input || '')));
         var absUrl = resolveUpstream(rawUrl);
         if (!absUrl) return origFetch(input, init);
 
-        var method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-        var hdrs = headersToObj((init && init.headers) || (input && input.headers));
-        var rawBody = init && init.body !== undefined ? init.body : undefined;
+        var method = ((init && init.method) || (isReqObj ? input.method : 'GET') || 'GET').toUpperCase();
+        var mergedHeaders = mergeHeaders(
+          isReqObj ? headersToObj(input.headers) : {},
+          init && init.headers ? headersToObj(init.headers) : {}
+        );
+        var signal = (init && init.signal) || (isReqObj ? input.signal : undefined);
 
-        return encodeBody(rawBody).then(function(encoded){
-          if (encoded.contentType && !Object.keys(hdrs).some(function(k){ return k.toLowerCase() === 'content-type'; })) {
-            hdrs['Content-Type'] = encoded.contentType;
+        var bodyPromise;
+        if (init && init.body !== undefined) {
+          bodyPromise = Promise.resolve(init.body);
+        } else if (isReqObj && method !== 'GET' && method !== 'HEAD') {
+          try {
+            bodyPromise = input.clone().arrayBuffer();
+          } catch (_e) {
+            bodyPromise = Promise.resolve(undefined);
           }
-          return origFetch(PROXY_REQ_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              bsid: CFG.sessionId,
-              url: absUrl,
-              method: method,
-              headers: hdrs,
-              bodyBase64: encoded.bodyBase64
-            })
+        } else {
+          bodyPromise = Promise.resolve(undefined);
+        }
+
+        return bodyPromise.then(function(rawBody){
+          return executeProxyFetch(absUrl, method, mergedHeaders, rawBody, signal);
+        }).then(function(meta){
+          var respHeaders = new Headers();
+          Object.keys(meta.headers).forEach(function(k){
+            try { respHeaders.append(k, meta.headers[k]); } catch (_e) {}
           });
-        }).then(function(res){
-          return res.json();
-        }).then(function(data){
-          if (!data || !data.ok) {
-            throw new TypeError((data && data.error) || 'Proxy fetch failed');
-          }
-          var bytes = base64ToBytes(data.bodyBase64);
-          var respHeaders = new Headers(data.headers || {});
-          var noBodyStatus = data.status === 204 || data.status === 205 || data.status === 304;
-          return new Response(noBodyStatus ? null : bytes, {
-            status: data.status || 200,
-            statusText: data.statusText || '',
-            headers: respHeaders
+          var responseBody = meta.noBody ? null : meta.transportRes.body;
+          var resp = new Response(responseBody, {
+            status: meta.status,
+            statusText: meta.statusText,
+            headers: respHeaders,
           });
+          try {
+            Object.defineProperty(resp, 'url', { value: meta.finalUrl, configurable: true });
+          } catch (_e) {}
+          return resp;
         });
       };
     }
 
-    // 2. Intercept XMLHttpRequest -> route via backend /browser/request
+    // 2. Intercept XMLHttpRequest -> streaming /browser/fetch with full events/responseType/abort/timeout
     if (OrigXHR && origFetch) {
+      function makeProgressEvent(type, loaded, total) {
+        try {
+          if (typeof ProgressEvent === 'function') {
+            return new ProgressEvent(type, {
+              lengthComputable: total > 0,
+              loaded: loaded,
+              total: total > 0 ? total : 0,
+            });
+          }
+        } catch (_e) {}
+        return { type: type, target: null, lengthComputable: total > 0, loaded: loaded, total: total > 0 ? total : 0 };
+      }
+
       function ProxiedXHR() {
         var self = this;
         var _method = 'GET';
@@ -226,6 +430,10 @@ function buildRuntimeShimScript(cfg: {
         var _useProxy = false;
         var _native = new OrigXHR();
         var _respHeaders = {};
+        var _controller = null;
+        var _timeoutTimer = null;
+        var _overrideMime = '';
+        var _aborted = false;
 
         this.readyState = 0;
         this.status = 0;
@@ -234,9 +442,15 @@ function buildRuntimeShimScript(cfg: {
         this.response = '';
         this.responseType = '';
         this.responseURL = '';
+        this.timeout = 0;
+        this.withCredentials = false;
         this.onreadystatechange = null;
+        this.onloadstart = null;
+        this.onprogress = null;
         this.onload = null;
         this.onerror = null;
+        this.onabort = null;
+        this.ontimeout = null;
         this.onloadend = null;
 
         var listeners = {};
@@ -249,24 +463,39 @@ function buildRuntimeShimScript(cfg: {
           if (listeners[type]) listeners[type] = listeners[type].filter(function(f){ return f !== fn; });
           if (!_useProxy) _native.removeEventListener(type, fn);
         };
-        function emit(type) {
+        function emit(type, ev) {
+          var evt = ev || { type: type, target: self };
           var handler = self['on' + type];
           if (typeof handler === 'function') {
-            try { handler.call(self, { type: type, target: self }); } catch (_e) {}
+            try { handler.call(self, evt); } catch (_e) {}
           }
-          (listeners[type] || []).forEach(function(fn){
-            try { fn.call(self, { type: type, target: self }); } catch (_e) {}
-          });
+          var list = (listeners[type] || []).slice();
+          for (var i = 0; i < list.length; i++) {
+            try { list[i].call(self, evt); } catch (_e) {}
+          }
+        }
+        function clearTimer() {
+          if (_timeoutTimer) { clearTimeout(_timeoutTimer); _timeoutTimer = null; }
         }
 
         this.open = function(method, url, asyncFlag) {
+          clearTimer();
+          _aborted = false;
           _method = String(method || 'GET').toUpperCase();
           var absUrl = resolveUpstream(url);
-          if (absUrl && asyncFlag !== false) {
+          if (absUrl && asyncFlag === false) {
+            throw new DOMException('Synchronous XMLHttpRequest is not supported through the Horizon proxy.', 'NetworkError');
+          }
+          if (absUrl) {
             _useProxy = true;
             _url = absUrl;
             _headers = {};
             _respHeaders = {};
+            self.status = 0;
+            self.statusText = '';
+            self.responseURL = '';
+            self.response = self.responseType === 'text' || self.responseType === '' ? '' : null;
+            self.responseText = '';
             self.readyState = 1;
             emit('readystatechange');
           } else {
@@ -277,9 +506,19 @@ function buildRuntimeShimScript(cfg: {
 
         this.setRequestHeader = function(name, value) {
           if (_useProxy) {
-            _headers[String(name)] = String(value);
+            var k = String(name);
+            var existingKey = Object.keys(_headers).find(function(ek){ return ek.toLowerCase() === k.toLowerCase(); });
+            if (existingKey) _headers[existingKey] = _headers[existingKey] + ', ' + String(value);
+            else _headers[k] = String(value);
           } else {
             _native.setRequestHeader(name, value);
+          }
+        };
+
+        this.overrideMimeType = function(mime) {
+          _overrideMime = String(mime || '');
+          if (!_useProxy && typeof _native.overrideMimeType === 'function') {
+            _native.overrideMimeType(mime);
           }
         };
 
@@ -299,11 +538,22 @@ function buildRuntimeShimScript(cfg: {
         };
 
         this.abort = function() {
-          if (!_useProxy) _native.abort();
+          if (!_useProxy) { _native.abort(); return; }
+          if (_aborted) return;
+          _aborted = true;
+          clearTimer();
+          if (_controller) { try { _controller.abort(); } catch (_e) {} }
+          self.status = 0;
+          self.readyState = 4;
+          emit('readystatechange');
+          emit('abort', makeProgressEvent('abort', 0, 0));
+          emit('loadend', makeProgressEvent('loadend', 0, 0));
         };
 
         this.send = function(body) {
           if (!_useProxy) {
+            _native.timeout = self.timeout;
+            _native.responseType = self.responseType;
             _native.onreadystatechange = function() {
               self.readyState = _native.readyState;
               self.status = _native.status;
@@ -315,68 +565,324 @@ function buildRuntimeShimScript(cfg: {
               }
               emit('readystatechange');
             };
-            _native.onload = function(){ emit('load'); };
-            _native.onerror = function(){ emit('error'); };
-            _native.onloadend = function(){ emit('loadend'); };
+            _native.onloadstart = function(e){ emit('loadstart', e); };
+            _native.onprogress = function(e){ emit('progress', e); };
+            _native.onload = function(e){ emit('load', e); };
+            _native.onerror = function(e){ emit('error', e); };
+            _native.onabort = function(e){ emit('abort', e); };
+            _native.ontimeout = function(e){ emit('timeout', e); };
+            _native.onloadend = function(e){ emit('loadend', e); };
             _native.send(body);
             return;
           }
 
-          encodeBody(body).then(function(encoded){
-            if (encoded.contentType && !Object.keys(_headers).some(function(k){ return k.toLowerCase() === 'content-type'; })) {
-              _headers['Content-Type'] = encoded.contentType;
-            }
-            return origFetch(PROXY_REQ_URL, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                bsid: CFG.sessionId,
-                url: _url,
-                method: _method,
-                headers: _headers,
-                bodyBase64: encoded.bodyBase64
-              })
+          _controller = typeof AbortController === 'function' ? new AbortController() : null;
+          var timedOut = false;
+          if (self.timeout > 0) {
+            _timeoutTimer = setTimeout(function(){
+              timedOut = true;
+              if (_controller) { try { _controller.abort(); } catch (_e) {} }
+              self.status = 0;
+              self.readyState = 4;
+              emit('readystatechange');
+              emit('timeout', makeProgressEvent('timeout', 0, 0));
+              emit('loadend', makeProgressEvent('loadend', 0, 0));
+            }, self.timeout);
+          }
+
+          emit('loadstart', makeProgressEvent('loadstart', 0, 0));
+
+          executeProxyFetch(_url, _method, _headers, body, _controller ? _controller.signal : undefined)
+            .then(function(meta){
+              if (_aborted || timedOut) return;
+              _respHeaders = meta.headers || {};
+              self.status = meta.status;
+              self.statusText = meta.statusText;
+              self.responseURL = meta.finalUrl || _url;
+              self.readyState = 2;
+              emit('readystatechange');
+
+              var declaredTotal = Number.parseInt(self.getResponseHeader('content-length') || '0', 10) || 0;
+              if (meta.noBody || !meta.transportRes.body) {
+                return { bytes: new Uint8Array(0), total: 0 };
+              }
+
+              var reader = meta.transportRes.body.getReader();
+              var chunks = [];
+              var loaded = 0;
+              self.readyState = 3;
+              function pump() {
+                return reader.read().then(function(res){
+                  if (_aborted || timedOut) return null;
+                  if (res.done) return { chunks: chunks, loaded: loaded, total: declaredTotal };
+                  chunks.push(res.value);
+                  loaded += res.value.byteLength;
+                  emit('readystatechange');
+                  emit('progress', makeProgressEvent('progress', loaded, declaredTotal));
+                  return pump();
+                });
+              }
+              return pump().then(function(done){
+                if (!done) return null;
+                var merged = new Uint8Array(done.loaded);
+                var offset = 0;
+                for (var i = 0; i < done.chunks.length; i++) {
+                  merged.set(done.chunks[i], offset);
+                  offset += done.chunks[i].byteLength;
+                }
+                return { bytes: merged, total: done.total };
+              });
+            })
+            .then(function(result){
+              if (!result || _aborted || timedOut) return;
+              clearTimer();
+              var bytes = result.bytes;
+              var contentType = _overrideMime || self.getResponseHeader('content-type') || 'application/octet-stream';
+              var rt = self.responseType || '';
+              var text = '';
+              if (rt === '' || rt === 'text' || rt === 'json' || rt === 'document') {
+                text = new TextDecoder('utf-8').decode(bytes);
+              }
+              if (rt === '' || rt === 'text') {
+                self.responseText = text;
+                self.response = text;
+              } else if (rt === 'arraybuffer') {
+                self.responseText = '';
+                self.response = bytes.buffer;
+              } else if (rt === 'blob') {
+                self.responseText = '';
+                self.response = new Blob([bytes], { type: contentType });
+              } else if (rt === 'json') {
+                self.responseText = '';
+                try { self.response = JSON.parse(text); } catch (_e) { self.response = null; }
+              } else if (rt === 'document') {
+                self.responseText = '';
+                try {
+                  var mime = contentType.split(';')[0].trim().toLowerCase();
+                  var parserType = mime.indexOf('xml') !== -1 ? 'application/xml' : 'text/html';
+                  self.response = new DOMParser().parseFromString(text, parserType);
+                } catch (_e) {
+                  self.response = null;
+                }
+              } else {
+                self.responseText = '';
+                self.response = bytes.buffer;
+              }
+              self.readyState = 4;
+              emit('readystatechange');
+              emit('load', makeProgressEvent('load', bytes.byteLength, result.total || bytes.byteLength));
+              emit('loadend', makeProgressEvent('loadend', bytes.byteLength, result.total || bytes.byteLength));
+            })
+            .catch(function(){
+              if (_aborted || timedOut) return;
+              clearTimer();
+              self.status = 0;
+              self.readyState = 4;
+              emit('readystatechange');
+              emit('error', makeProgressEvent('error', 0, 0));
+              emit('loadend', makeProgressEvent('loadend', 0, 0));
             });
-          }).then(function(res){
-            return res.json();
-          }).then(function(data){
-            if (!data || !data.ok) throw new Error((data && data.error) || 'Proxy XHR failed');
-            var bytes = base64ToBytes(data.bodyBase64);
-            var text = new TextDecoder('utf-8').decode(bytes);
-            _respHeaders = data.headers || {};
-            self.status = data.status || 200;
-            self.statusText = data.statusText || '';
-            self.responseURL = data.finalUrl || _url;
-            self.responseText = text;
-            if (self.responseType === 'arraybuffer') self.response = bytes.buffer;
-            else if (self.responseType === 'json') { try { self.response = JSON.parse(text); } catch (_e) { self.response = null; } }
-            else self.response = text;
-            self.readyState = 4;
-            emit('readystatechange');
-            emit('load');
-            emit('loadend');
-          }).catch(function(){
-            self.status = 0;
-            self.readyState = 4;
-            emit('readystatechange');
-            emit('error');
-            emit('loadend');
-          });
         };
       }
+      ProxiedXHR.UNSENT = 0;
+      ProxiedXHR.OPENED = 1;
+      ProxiedXHR.HEADERS_RECEIVED = 2;
+      ProxiedXHR.LOADING = 3;
+      ProxiedXHR.DONE = 4;
       window.XMLHttpRequest = ProxiedXHR;
     }
 
-    // 3. Intercept window.open -> keep popups inside the proxy browser
+    // 3. Intercept WebSocket -> wss/ws relay via /browser/ws
+    if (OrigWS && PROXY_WS_ORIGIN) {
+      function ProxiedWebSocket(url, protocols) {
+        var proxiedUrl = makeWsProxyUrl(url);
+        if (!proxiedUrl) {
+          throw new DOMException('Invalid or restricted WebSocket URL', 'SecurityError');
+        }
+        return protocols !== undefined ? new OrigWS(proxiedUrl, protocols) : new OrigWS(proxiedUrl);
+      }
+      ProxiedWebSocket.CONNECTING = 0;
+      ProxiedWebSocket.OPEN = 1;
+      ProxiedWebSocket.CLOSING = 2;
+      ProxiedWebSocket.CLOSED = 3;
+      ProxiedWebSocket.prototype = OrigWS.prototype;
+      window.WebSocket = ProxiedWebSocket;
+    }
+
+    // 4. Intercept EventSource (SSE) -> streaming relay via /browser/events
+    if (OrigES) {
+      function ProxiedEventSource(url, init) {
+        var proxiedUrl = makeEventSourceProxyUrl(url, '');
+        if (!proxiedUrl) {
+          throw new DOMException('Invalid or restricted EventSource URL', 'SecurityError');
+        }
+        var instance = new OrigES(proxiedUrl, init);
+        return instance;
+      }
+      ProxiedEventSource.CONNECTING = 0;
+      ProxiedEventSource.OPEN = 1;
+      ProxiedEventSource.CLOSED = 2;
+      ProxiedEventSource.prototype = OrigES.prototype;
+      window.EventSource = ProxiedEventSource;
+    }
+
+    // 5. Intercept window.open -> keep popups inside the proxy browser with safe stub
     window.open = function(url) {
       var absUrl = resolveUpstream(url);
       if (absUrl) {
         postParent({ type: 'HORIZON_BROWSER_OPEN', tabId: CFG.tabId, url: absUrl });
       }
-      return null;
+      return {
+        closed: false,
+        opener: window,
+        focus: function(){},
+        blur: function(){},
+        close: function(){ this.closed = true; },
+        postMessage: function(){},
+      };
     };
 
-    // 4. Intercept dynamically created/modified <a href> / <area href> clicks
+    // 6. Intercept dynamic setAttribute / setAttributeNS for URL-bearing attributes
+    var ASSET_ATTRS = { src: 1, poster: 1, data: 1, 'data-src': 1 };
+    var PAGE_ATTRS = { href: 1, formaction: 1 };
+
+    function rewriteCssInline(val) {
+      return String(val || '').replace(/url\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)"'\\s]+))\\s*\\)/gi, function(m, dq, sq, bare){
+        var raw = (dq || sq || bare || '').trim();
+        if (!raw || raw.charAt(0) === '#' || isProxyPath(raw) || /^data:/i.test(raw)) return m;
+        var abs = resolveUpstream(raw);
+        if (!abs) return 'url("about:blank")';
+        return 'url("' + makeResolveUrl('asset', abs) + '")';
+      });
+    }
+
+    function rewriteSrcsetClient(val) {
+      return String(val || '').split(',').map(function(part){
+        var t = part.trim();
+        if (!t) return '';
+        var sp = t.search(/\\s/);
+        var u = sp === -1 ? t : t.slice(0, sp);
+        var d = sp === -1 ? '' : t.slice(sp + 1).trim();
+        if (isProxyPath(u) || /^data:/i.test(u)) return t;
+        var nu = makeResolveUrl('asset', u);
+        return d ? nu + ' ' + d : nu;
+      }).filter(Boolean).join(', ');
+    }
+
+    function transformAttrForElement(el, name, value) {
+      if (value == null) return value;
+      var lower = String(name || '').toLowerCase();
+      var valStr = String(value);
+      if (!valStr || isProxyPath(valStr)) return valStr;
+      var tag = (el && el.tagName ? el.tagName : '').toUpperCase();
+
+      if (lower === 'srcset' || lower === 'data-srcset') {
+        return rewriteSrcsetClient(valStr);
+      }
+      if (lower === 'style') {
+        return rewriteCssInline(valStr);
+      }
+      if (ASSET_ATTRS[lower]) {
+        if (tag === 'IFRAME' || tag === 'FRAME') return makeResolveUrl('page', valStr);
+        return makeResolveUrl('asset', valStr);
+      }
+      if (PAGE_ATTRS[lower]) {
+        if (tag === 'LINK' || tag === 'USE' || tag === 'IMAGE') return makeResolveUrl('asset', valStr);
+        if (tag === 'A' && el.hasAttribute && el.hasAttribute('download')) return makeResolveUrl('download', valStr);
+        return makeResolveUrl('page', valStr);
+      }
+      if (lower === 'xlink:href' && (tag === 'USE' || tag === 'IMAGE')) {
+        return makeResolveUrl('asset', valStr);
+      }
+      if (lower === 'action' && tag === 'FORM') {
+        return makeResolveUrl('page', valStr);
+      }
+      return valStr;
+    }
+
+    Element.prototype.setAttribute = function(name, value) {
+      var nextVal = transformAttrForElement(this, name, value);
+      return OrigSetAttr.call(this, name, nextVal);
+    };
+    if (OrigSetAttrNS) {
+      Element.prototype.setAttributeNS = function(ns, name, value) {
+        var nextVal = transformAttrForElement(this, name, value);
+        return OrigSetAttrNS.call(this, ns, name, nextVal);
+      };
+    }
+
+    // 7. Intercept common property setters (.src, .href, .srcset, .poster, .action)
+    function patchUrlProp(ctor, prop, kindFn) {
+      if (!ctor || !ctor.prototype) return;
+      var desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+      if (!desc || !desc.set || !desc.get || !desc.configurable) return;
+      Object.defineProperty(ctor.prototype, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: function(){ return desc.get.call(this); },
+        set: function(val){
+          var kind = typeof kindFn === 'function' ? kindFn(this) : kindFn;
+          var next = val;
+          if (typeof val === 'string' && val && !isProxyPath(val)) {
+            next = kind === 'srcset' ? rewriteSrcsetClient(val) : makeResolveUrl(kind, val);
+          }
+          return desc.set.call(this, next);
+        }
+      });
+    }
+    patchUrlProp(typeof HTMLImageElement !== 'undefined' ? HTMLImageElement : null, 'src', 'asset');
+    patchUrlProp(typeof HTMLImageElement !== 'undefined' ? HTMLImageElement : null, 'srcset', 'srcset');
+    patchUrlProp(typeof HTMLScriptElement !== 'undefined' ? HTMLScriptElement : null, 'src', 'asset');
+    patchUrlProp(typeof HTMLLinkElement !== 'undefined' ? HTMLLinkElement : null, 'href', 'asset');
+    patchUrlProp(typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : null, 'src', 'page');
+    patchUrlProp(typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement : null, 'src', 'asset');
+    patchUrlProp(typeof HTMLSourceElement !== 'undefined' ? HTMLSourceElement : null, 'src', 'asset');
+    patchUrlProp(typeof HTMLSourceElement !== 'undefined' ? HTMLSourceElement : null, 'srcset', 'srcset');
+    patchUrlProp(typeof HTMLVideoElement !== 'undefined' ? HTMLVideoElement : null, 'poster', 'asset');
+    patchUrlProp(typeof HTMLAnchorElement !== 'undefined' ? HTMLAnchorElement : null, 'href', function(el){
+      return el && el.hasAttribute && el.hasAttribute('download') ? 'download' : 'page';
+    });
+
+    // 8. MutationObserver to rewrite dynamically injected HTML nodes without infinite loops
+    function sanitizeAndRewriteElement(el) {
+      if (!el || el.nodeType !== 1) return;
+      if (rewrittenNodes && rewrittenNodes.has(el)) return;
+      if (el.hasAttribute && el.hasAttribute('data-horizon-shim')) return;
+      var attrs = ['src', 'href', 'srcset', 'data-src', 'data-srcset', 'poster', 'data', 'formaction', 'style'];
+      for (var i = 0; i < attrs.length; i++) {
+        var a = attrs[i];
+        if (!el.hasAttribute || !el.hasAttribute(a)) continue;
+        var cur = el.getAttribute(a);
+        if (!cur || isProxyPath(cur)) continue;
+        var next = transformAttrForElement(el, a, cur);
+        if (next && next !== cur) {
+          OrigSetAttr.call(el, a, next);
+        }
+      }
+      if (rewrittenNodes) rewrittenNodes.add(el);
+    }
+
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+      var observer = new MutationObserver(function(mutations){
+        for (var i = 0; i < mutations.length; i++) {
+          var m = mutations[i];
+          if (m.type === 'childList' && m.addedNodes) {
+            for (var j = 0; j < m.addedNodes.length; j++) {
+              var n = m.addedNodes[j];
+              if (!n || n.nodeType !== 1) continue;
+              sanitizeAndRewriteElement(n);
+              if (n.querySelectorAll) {
+                var desc = n.querySelectorAll('[src],[href],[srcset],[data-src],[data-srcset],[poster],[data],[formaction],[style]');
+                for (var k = 0; k < desc.length; k++) sanitizeAndRewriteElement(desc[k]);
+              }
+            }
+          }
+        }
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+
+    // 9. Intercept dynamically created/modified <a href> / <area href> clicks
     document.addEventListener('click', function(ev) {
       var el = ev.target && ev.target.closest ? ev.target.closest('a[href],area[href]') : null;
       if (!el) return;
@@ -385,20 +891,29 @@ function buildRuntimeShimScript(cfg: {
       var absUrl = resolveUpstream(raw);
       if (absUrl) {
         ev.preventDefault();
-        postParent({ type: 'HORIZON_BROWSER_NAV_REQUEST', tabId: CFG.tabId, url: absUrl });
+        if (el.hasAttribute('download')) {
+          window.location.assign(makeResolveUrl('download', absUrl));
+        } else {
+          postParent({ type: 'HORIZON_BROWSER_NAV_REQUEST', tabId: CFG.tabId, url: absUrl });
+        }
       }
     }, true);
 
-    // 5. Guard dynamic forms whose action was set via JS without hitting /browser/form
+    // 10. Guard dynamic forms whose action was set via JS without hitting /browser/form
     document.addEventListener('submit', function(ev) {
       var form = ev.target;
       if (!form || !form.getAttribute) return;
-      var action = form.getAttribute('action') || '';
+      var submitter = ev.submitter;
+      var action = (submitter && submitter.getAttribute && submitter.getAttribute('formaction')) ||
+        form.getAttribute('action') || '';
       if (isProxyPath(action)) return;
       var absUrl = resolveUpstream(action || CFG.baseUrl);
       if (!absUrl) return;
       ev.preventDefault();
-      var method = String(form.getAttribute('method') || 'GET').toUpperCase();
+      var method = String(
+        (submitter && submitter.getAttribute && submitter.getAttribute('formmethod')) ||
+        form.getAttribute('method') || 'GET'
+      ).toUpperCase();
       if (method === 'GET') {
         try {
           var targetObj = new URL(absUrl);
@@ -411,10 +926,11 @@ function buildRuntimeShimScript(cfg: {
       }
     }, true);
 
-    // 6. Safely track SPA history.pushState / replaceState without opaque-origin crashes
+    // 11. Safely track SPA history.pushState / replaceState / hashchange without opaque-origin crashes
     if (window.history) {
       var wrapHistory = function(name) {
         var orig = window.history[name];
+        if (typeof orig !== 'function') return;
         window.history[name] = function(state, title, url) {
           if (typeof url === 'string' && url) {
             var nextAbs = resolveUpstream(url);
@@ -433,9 +949,28 @@ function buildRuntimeShimScript(cfg: {
       wrapHistory('pushState');
       wrapHistory('replaceState');
     }
+
+    // 12. Service Worker cannot operate in an opaque-origin sandbox; fail predictably without crashing callers
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+      try {
+        navigator.serviceWorker.register = function() {
+          return Promise.reject(new DOMException('Service Worker is not supported inside the Horizon proxy sandbox.', 'SecurityError'));
+        };
+      } catch (_e) {}
+    }
   } catch (_err) {}
 })();</script>`;
 }
+
+const NON_JS_SCRIPT_TYPES = new Set([
+  'application/json',
+  'application/ld+json',
+  'importmap',
+  'speculationrules',
+  'text/template',
+  'text/x-template',
+  'text/html',
+]);
 
 export function rewriteBrowserHtmlDocument(
   rawHtml: string,
@@ -485,11 +1020,14 @@ export function rewriteBrowserHtmlDocument(
   const makePageUrl = (resolvedUrl: string): string =>
     buildBrowserPageUrl(options.sessionId, options.tabId, options.encryptTargetUrl(resolvedUrl));
 
+  const makeDownloadUrl = (resolvedUrl: string): string =>
+    buildBrowserDownloadUrl(options.sessionId, options.encryptTargetUrl(resolvedUrl));
+
   $('a[href], area[href]').each((_idx, el) => {
     const href = $(el).attr('href');
     if (!href) return;
     const trimmed = href.trim();
-    if (trimmed.startsWith('#')) return;
+    if (trimmed.startsWith('#') || isAlreadyProxiedPath(trimmed)) return;
 
     const resolved = resolveSafeUrl(trimmed, effectiveBaseUrl);
     if (!resolved || resolved.startsWith('data:')) {
@@ -498,7 +1036,11 @@ export function rewriteBrowserHtmlDocument(
       return;
     }
 
-    $(el).attr('href', makePageUrl(resolved));
+    const isDownload = $(el).attr('download') !== undefined;
+    $(el).attr(
+      'href',
+      rewriteUrlPreservingFragment(resolved, isDownload ? makeDownloadUrl : makePageUrl)
+    );
     const target = ($(el).attr('target') || '').trim().toLowerCase();
     if (target === '_top' || target === '_parent' || target === '_blank') {
       $(el).attr('target', '_self');
@@ -507,7 +1049,7 @@ export function rewriteBrowserHtmlDocument(
 
   $('iframe[src], frame[src]').each((_idx, el) => {
     const src = $(el).attr('src');
-    if (!src) return;
+    if (!src || isAlreadyProxiedPath(src)) return;
     const resolved = resolveSafeUrl(src, effectiveBaseUrl);
     if (!resolved || resolved.startsWith('data:')) {
       $(el).attr('src', 'about:blank');
@@ -520,7 +1062,7 @@ export function rewriteBrowserHtmlDocument(
     'img[src], script[src], source[src], video[src], audio[src], track[src], embed[src], input[src]'
   ).each((_idx, el) => {
     const src = $(el).attr('src');
-    if (!src) return;
+    if (!src || isAlreadyProxiedPath(src)) return;
     const resolved = resolveSafeUrl(src, effectiveBaseUrl);
     if (!resolved) {
       $(el).removeAttr('src');
@@ -530,21 +1072,21 @@ export function rewriteBrowserHtmlDocument(
       $(el).attr('src', resolved);
       return;
     }
-    $(el).attr('src', makeAssetUrl(resolved));
+    $(el).attr('src', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
   });
 
-  $('img[data-src]').each((_idx, el) => {
+  $('img[data-src], source[data-src]').each((_idx, el) => {
     const dataSrc = $(el).attr('data-src');
-    if (!dataSrc) return;
+    if (!dataSrc || isAlreadyProxiedPath(dataSrc)) return;
     const resolved = resolveSafeUrl(dataSrc, effectiveBaseUrl);
     if (resolved && !resolved.startsWith('data:')) {
-      $(el).attr('data-src', makeAssetUrl(resolved));
+      $(el).attr('data-src', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
     }
   });
 
   $('video[poster]').each((_idx, el) => {
     const poster = $(el).attr('poster');
-    if (!poster) return;
+    if (!poster || isAlreadyProxiedPath(poster)) return;
     const resolved = resolveSafeUrl(poster, effectiveBaseUrl);
     if (!resolved) {
       $(el).removeAttr('poster');
@@ -557,7 +1099,7 @@ export function rewriteBrowserHtmlDocument(
 
   $('object[data]').each((_idx, el) => {
     const dataAttr = $(el).attr('data');
-    if (!dataAttr) return;
+    if (!dataAttr || isAlreadyProxiedPath(dataAttr)) return;
     const resolved = resolveSafeUrl(dataAttr, effectiveBaseUrl);
     if (!resolved || resolved.startsWith('data:')) {
       $(el).removeAttr('data');
@@ -574,9 +1116,32 @@ export function rewriteBrowserHtmlDocument(
     else $(el).removeAttr('srcset');
   });
 
+  $('img[data-srcset], source[data-srcset]').each((_idx, el) => {
+    const dataSrcset = $(el).attr('data-srcset');
+    if (!dataSrcset) return;
+    const rewritten = rewriteSrcset(dataSrcset, effectiveBaseUrl, makeAssetUrl);
+    if (rewritten) $(el).attr('data-srcset', rewritten);
+  });
+
+  // Rewrite SVG external sprite/image references while preserving #id fragments
+  $('use[href], use[xlink\\:href], image[href], image[xlink\\:href]').each((_idx, el) => {
+    for (const attr of ['href', 'xlink:href']) {
+      const val = $(el).attr(attr);
+      if (!val || val.trim().startsWith('#') || isAlreadyProxiedPath(val)) continue;
+      const resolved = resolveSafeUrl(val, effectiveBaseUrl);
+      if (!resolved) continue;
+      $(el).attr(
+        attr,
+        resolved.startsWith('data:')
+          ? resolved
+          : rewriteUrlPreservingFragment(resolved, makeAssetUrl)
+      );
+    }
+  });
+
   $('link[href]').each((_idx, el) => {
     const href = $(el).attr('href');
-    if (!href) return;
+    if (!href || isAlreadyProxiedPath(href)) return;
     const rel = ($(el).attr('rel') || '').toLowerCase();
     if (rel.includes('manifest') || rel.includes('preconnect') || rel.includes('dns-prefetch')) {
       $(el).remove();
@@ -591,13 +1156,33 @@ export function rewriteBrowserHtmlDocument(
       $(el).attr('href', resolved);
       return;
     }
-    $(el).attr('href', makeAssetUrl(resolved));
+    $(el).attr('href', rewriteUrlPreservingFragment(resolved, makeAssetUrl));
+  });
+
+  // Rewrite button/input formaction attributes
+  $('button[formaction], input[formaction]').each((_idx, el) => {
+    const raw = $(el).attr('formaction');
+    if (!raw || isAlreadyProxiedPath(raw)) return;
+    const resolved = resolveSafeUrl(raw, effectiveBaseUrl);
+    if (!resolved || resolved.startsWith('data:')) {
+      $(el).removeAttr('formaction');
+      return;
+    }
+    const enc = options.encryptTargetUrl(resolved);
+    const fm = ($(el).attr('formmethod') || 'get').trim().toLowerCase();
+    $(el).attr(
+      'formaction',
+      fm === 'post'
+        ? buildBrowserFormUrl(options.sessionId, options.tabId, enc)
+        : buildBrowserPageUrl(options.sessionId, options.tabId, enc)
+    );
   });
 
   // Rewrite BOTH GET and POST forms through /browser/page or /browser/form
   $('form').each((_idx, el) => {
     const method = ($(el).attr('method') || 'get').trim().toLowerCase();
     const rawAction = $(el).attr('action') || effectiveBaseUrl;
+    if (isAlreadyProxiedPath(rawAction)) return;
     const resolved = resolveSafeUrl(rawAction, effectiveBaseUrl);
     if (!resolved || resolved.startsWith('data:')) {
       $(el).attr('action', '#');
@@ -622,6 +1207,25 @@ export function rewriteBrowserHtmlDocument(
           `<input type="hidden" name="u" value="${escEnc}" />` +
           (options.tabId ? `<input type="hidden" name="btab" value="${escTab}" />` : '')
       );
+    }
+  });
+
+  // AST-rewrite inline <script> blocks safely (no regex bulk replacement)
+  $('script:not([src])').each((_idx, el) => {
+    if ($(el).attr('data-horizon-shim') || $(el).attr('data-horizon-rewritten')) return;
+    const rawType = ($(el).attr('type') || '').trim().toLowerCase();
+    if (rawType && NON_JS_SCRIPT_TYPES.has(rawType)) return;
+    const isModule = rawType === 'module';
+    const inlineCode = $(el).html();
+    if (!inlineCode) return;
+    const rewritten = rewriteJavaScriptAst(inlineCode, {
+      baseUrl: effectiveBaseUrl,
+      buildAssetUrl: makeAssetUrl,
+      mode: isModule ? 'module' : 'auto',
+    });
+    if (rewritten.modified) {
+      $(el).text(rewritten.code);
+      $(el).attr('data-horizon-rewritten', '1');
     }
   });
 
@@ -660,7 +1264,7 @@ export function rewriteBrowserHtmlDocument(
     title,
     displayUrl: options.baseUrl,
   });
-  const bridgeScript = `<script>(function(){try{window.parent.postMessage(${metaPayload},'*');}catch(e){}})();</script>`;
+  const bridgeScript = `<script data-horizon-shim="1">(function(){try{window.parent.postMessage(${metaPayload},'*');}catch(e){}})();</script>`;
   if ($('body').length > 0) {
     $('body').append(bridgeScript);
   } else {
