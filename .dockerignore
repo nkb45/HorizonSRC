@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+.git
+.aistudio
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+npm-debug.log*

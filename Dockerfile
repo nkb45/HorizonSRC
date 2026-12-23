@@ -6,9 +6,10 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# Install dependencies (repo ships bun.lock; supports package-lock.json if added later)
+# Install dependencies (repo ships bun.lock where vite@8.4.5 + esbuild@0.25.12 are resolved;
+# npm 10 requires --legacy-peer-deps due to vite's peerOptional esbuild range)
 COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps --no-audit --no-fund; else npm install --legacy-peer-deps --no-audit --no-fund; fi
 
 # Space-separated Playwright engines to install (e.g. "chromium" or "chromium firefox webkit")
 # Only 1 engine ever runs concurrently in memory; installing more only increases image size.
