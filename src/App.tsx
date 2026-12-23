@@ -17,11 +17,13 @@ import {
   createHeadlessTab,
   destroyHeadlessSession,
   destroyHeadlessSessionBeacon,
+  getHeadlessEngineLabel,
   getHeadlessStatus,
   type HeadlessEngineId,
   type HeadlessRenderMode,
   type HeadlessStatusSnapshot,
   type HeadlessTabSnapshot,
+  isScreenshotSupported,
   loadSavedHeadlessEngine,
   loadSavedHeadlessRenderMode,
   navigateHeadlessTab,
@@ -34,16 +36,24 @@ import {
 import type { ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
 import {
+  createCustomWallpaperFromFile,
   HOME_WALLPAPERS,
+  type HomeWallpaper,
+  loadCustomWallpapers,
   loadSavedWallpaperId,
+  removeCustomWallpaper,
   saveWallpaperId,
 } from './core/wallpapers';
 
 export default function App() {
   const browser = useHorizonBrowser();
   const [mode, setMode] = useState<ProxyMode>('browser');
+  const [customWallpapers, setCustomWallpapers] = useState<HomeWallpaper[]>(() =>
+    loadCustomWallpapers()
+  );
   const [wallpaperId, setWallpaperId] = useState<string>(() => loadSavedWallpaperId());
   const [prevWallpaperId, setPrevWallpaperId] = useState<string | null>(null);
+  const [isRotatingKey, setIsRotatingKey] = useState(false);
   const fadeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -114,7 +124,11 @@ export default function App() {
   const headlessTabEnginesRef = useRef<Record<string, HeadlessEngineId>>({});
   headlessTabEnginesRef.current = headlessTabEngines;
   const hDestroyPromisesRef = useRef<Partial<Record<HeadlessEngineId, Promise<void>>>>({});
-  const hSessionGenRef = useRef<Record<HeadlessEngineId, number>>({ chromium: 0, obscura: 0 });
+  const hSessionGenRef = useRef<Record<HeadlessEngineId, number>>({
+    chromium: 0,
+    obscura: 0,
+    lightpanda: 0,
+  });
   const hLastErrorRef = useRef<string | null>(null);
   const hStatusRef = useRef<HeadlessStatusSnapshot | null>(null);
   hStatusRef.current = hStatus;
@@ -131,6 +145,10 @@ export default function App() {
       if (status) {
         setHStatus(status);
         setHBlockMedia(status.blockHeavyMediaDefault);
+        if (!isScreenshotSupported(status, hEngineRef.current)) {
+          setHRenderMode('dom');
+          saveHeadlessRenderMode('dom');
+        }
         // Never auto-select or auto-switch the user's chosen engine.
         // If the saved engine is unavailable, keep it selected and surface the reason in UI.
         const selected = status.engines.find((e) => e.id === hEngineRef.current);
@@ -259,6 +277,7 @@ export default function App() {
         }
         const created = await createHeadlessSession({
           engine: targetEngine,
+          replaceActive: true,
         });
         if (myGen !== hSessionGenRef.current[targetEngine]) {
           void destroySessionTracked(targetEngine, created.sessionId).finally(() => {
@@ -266,7 +285,40 @@ export default function App() {
           });
           return null;
         }
-        const nextSessions = { ...hSessionsRef.current, [created.engine]: created.sessionId };
+
+        // Enforce strictly 1 active engine in UI state matching server replaceActive
+        const nextTabEngines = { ...headlessTabEnginesRef.current };
+        const nextTabMap = { ...headlessTabMapRef.current };
+        const nextTabSessions = { ...headlessTabSessionsRef.current };
+        const staleTabs: string[] = [];
+        for (const [tid, eng] of Object.entries(nextTabEngines)) {
+          if (eng !== created.engine) {
+            delete nextTabEngines[tid];
+            delete nextTabMap[tid];
+            delete nextTabSessions[tid];
+            staleTabs.push(tid);
+          }
+        }
+        if (staleTabs.length > 0) {
+          headlessTabEnginesRef.current = nextTabEngines;
+          setHeadlessTabEngines(nextTabEngines);
+          headlessTabMapRef.current = nextTabMap;
+          setHeadlessTabMap(nextTabMap);
+          headlessTabSessionsRef.current = nextTabSessions;
+          setHeadlessTabSessions(nextTabSessions);
+          setHeadlessNavHistory((prev) => {
+            const next = { ...prev };
+            for (const tid of staleTabs) delete next[tid];
+            return next;
+          });
+          for (const tid of staleTabs) {
+            browser.resetTabHome(tid);
+          }
+        }
+
+        const nextSessions: Partial<Record<HeadlessEngineId, string>> = {
+          [created.engine]: created.sessionId,
+        };
         hSessionsRef.current = nextSessions;
         setHSessions(nextSessions);
         if (hEngineRef.current === created.engine) {
@@ -289,7 +341,7 @@ export default function App() {
         }
       }
     },
-    [destroySessionTracked, refreshHeadlessStatus]
+    [browser, destroySessionTracked, refreshHeadlessStatus]
   );
 
   const ensureHeadlessTabFor = useCallback(
@@ -515,6 +567,10 @@ export default function App() {
       if (tabEngine) {
         hEngineRef.current = tabEngine;
         setHEngine(tabEngine);
+        if (!isScreenshotSupported(hStatusRef.current, tabEngine)) {
+          setHRenderMode('dom');
+          saveHeadlessRenderMode('dom');
+        }
       }
     },
     [browser]
@@ -657,7 +713,7 @@ export default function App() {
     async (targetEngine?: HeadlessEngineId) => {
       const enginesToStop: HeadlessEngineId[] = targetEngine
         ? [targetEngine]
-        : ['chromium', 'obscura'];
+        : ['chromium', 'obscura', 'lightpanda'];
       const stopSet = new Set(enginesToStop);
 
       const nextMap = { ...headlessTabMapRef.current };
@@ -723,7 +779,12 @@ export default function App() {
       saveHeadlessEngine(nextEngine);
       setHError(null);
 
-      // Reopen only the active tab on the selected engine; leave other tabs/engines running freely
+      if (!isScreenshotSupported(hStatusRef.current, nextEngine)) {
+        setHRenderMode('dom');
+        saveHeadlessRenderMode('dom');
+      }
+
+      // Reopen the active tab on the selected engine; replaceActive keeps only 1 engine running
       const reopenUrl =
         activeTab.proxyMode === 'headless' && activeTab.currentUrl
           ? activeTab.currentUrl
@@ -923,11 +984,9 @@ export default function App() {
         : 'Connecting...'
       : mode === 'browser' && vInitializing
         ? 'Connecting...'
-        : mode === 'headless' && hInitializing
-          ? hEngine === 'obscura'
-            ? 'Launching Obscura...'
-            : 'Launching Chromium...'
-          : null;
+      : mode === 'headless' && hInitializing
+        ? `Launching ${getHeadlessEngineLabel(hEngine)}...`
+        : null;
   const activeCookieCount = mode === 'headless' ? hCookieCount : vCookieCount;
   const activeCanClearCookies =
     mode === 'headless'
@@ -942,8 +1001,9 @@ export default function App() {
       ? Boolean(headlessNavHistory[activeTab.id]?.canGoForward)
       : browser.canGoForward;
 
+  const allWallpapers = [...HOME_WALLPAPERS, ...customWallpapers];
   const activeWallpaper =
-    HOME_WALLPAPERS.find((item) => item.id === wallpaperId) ?? HOME_WALLPAPERS[0];
+    allWallpapers.find((item) => item.id === wallpaperId) ?? HOME_WALLPAPERS[0];
   const isHome = !activeTab.proxySrc;
 
   const handleSelectWallpaper = useCallback(
@@ -963,8 +1023,39 @@ export default function App() {
     [wallpaperId]
   );
 
+  const handleUploadWallpaper = useCallback(
+    async (file: File) => {
+      const { wallpaper, allCustom } = await createCustomWallpaperFromFile(file);
+      setCustomWallpapers(allCustom);
+      handleSelectWallpaper(wallpaper.id);
+    },
+    [handleSelectWallpaper]
+  );
+
+  const handleDeleteCustomWallpaper = useCallback(
+    (id: string) => {
+      const nextCustom = removeCustomWallpaper(id);
+      setCustomWallpapers(nextCustom);
+      if (wallpaperId === id) {
+        handleSelectWallpaper(HOME_WALLPAPERS[0].id);
+      }
+    },
+    [handleSelectWallpaper, wallpaperId]
+  );
+
+  const handleRotateKeys = useCallback(async () => {
+    if (isRotatingKey) return;
+    setIsRotatingKey(true);
+    try {
+      browser.triggerKeyExchange();
+      await initVBrowserSession();
+    } finally {
+      setIsRotatingKey(false);
+    }
+  }, [browser, initVBrowserSession, isRotatingKey]);
+
   const prevWallpaper = prevWallpaperId
-    ? HOME_WALLPAPERS.find((item) => item.id === prevWallpaperId) ?? null
+    ? allWallpapers.find((item) => item.id === prevWallpaperId) ?? null
     : null;
 
   return (
@@ -1055,9 +1146,11 @@ export default function App() {
           onSettingsOpen={refreshHeadlessStatus}
           headlessBlockMedia={hBlockMedia}
           onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
-          wallpapers={HOME_WALLPAPERS}
+          wallpapers={allWallpapers}
           activeWallpaperId={activeWallpaper.id}
           onSelectWallpaper={handleSelectWallpaper}
+          onUploadWallpaper={handleUploadWallpaper}
+          onDeleteCustomWallpaper={handleDeleteCustomWallpaper}
         />
 
         <div className="flex flex-1 flex-col overflow-hidden">
@@ -1073,9 +1166,15 @@ export default function App() {
             onIframeLoad={(tabId) => browser.clearTabLoading(tabId)}
             onDismissTabError={(tabId) => browser.clearTabError(tabId)}
             onDismissSessionError={handleDismissSessionError}
+            onRotateKey={() => void handleRotateKeys()}
+            isRotatingKey={isRotatingKey}
+            onModeChange={handleModeChange}
+            headlessStatus={hStatus}
             headlessSessionId={hSessionId}
+            headlessEngine={hEngine}
+            onHeadlessEngineChange={(next) => void handleHeadlessEngineChange(next)}
             headlessRenderMode={hRenderMode}
-            headlessEngineLabel={hEngine === 'obscura' ? 'Obscura' : 'Chromium'}
+            headlessEngineLabel={getHeadlessEngineLabel(hEngine)}
             headlessBlockMedia={hBlockMedia}
             headlessTabMap={headlessTabMap}
             headlessTabSessions={headlessTabSessions}

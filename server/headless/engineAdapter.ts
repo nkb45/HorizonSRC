@@ -45,6 +45,22 @@ export const ENGINE_CAPABILITIES: Record<HeadlessEngineId, HeadlessEngineCapabil
       'Canvas/WebGL pixels cannot be reproduced as pure DOM elements; use Screenshot mode when needed.',
     ],
   },
+  lightpanda: {
+    screenshot: false,
+    domRendering: true,
+    shadowDomOpen: false,
+    shadowDomClosedDetect: false,
+    cdpDomSnapshot: false,
+    cdpScreencast: false,
+    jsExecution: true,
+    frameTree: false,
+    cookies: false,
+    resourceProxy: false,
+    notes: [
+      'Lightpanda はピクセルを描画しないためスクリーンショットと screencast は利用できない（DOM 方式のみ対応）。',
+      'cdpDomSnapshot / shadowDomClosedDetect / frameTree / cookies / resourceProxy は実機バイナリでの未検証項目を含むため安全側で false としています。',
+    ],
+  },
 };
 
 export function buildRenderModeStatuses(

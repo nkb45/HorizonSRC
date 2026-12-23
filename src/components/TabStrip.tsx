@@ -46,12 +46,6 @@ export function TabStrip({
                   : 'mb-[2px] h-5.5 rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
-              {isActive && (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute right-0 top-0 left-0 h-[1.5px] bg-white/75"
-                />
-              )}
               {tab.isLoading && (
                 <Loader2
                   aria-hidden="true"

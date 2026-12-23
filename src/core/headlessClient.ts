@@ -1,4 +1,4 @@
-export type HeadlessEngineId = 'chromium' | 'obscura';
+export type HeadlessEngineId = 'chromium' | 'obscura' | 'lightpanda';
 export type HeadlessRenderMode = 'dom' | 'screenshot';
 
 export interface HeadlessEngineCapabilities {
@@ -35,10 +35,28 @@ export interface HeadlessEngineInfo {
 const ENGINE_STORAGE_KEY = 'horizon.headless.engine';
 const RENDER_MODE_STORAGE_KEY = 'horizon.headless.renderMode';
 
+export function getHeadlessEngineLabel(engine: string | null | undefined): string {
+  if (engine === 'obscura') return 'Obscura';
+  if (engine === 'lightpanda') return 'Lightpanda';
+  return 'Chromium';
+}
+
+export function isScreenshotSupported(
+  status: HeadlessStatusSnapshot | null | undefined,
+  engine: HeadlessEngineId
+): boolean {
+  const info = status?.engines?.find((e) => e.id === engine);
+  if (info?.capabilities) return info.capabilities.screenshot;
+  if (info?.renderModes?.screenshot) {
+    return info.renderModes.screenshot.available || !info.available;
+  }
+  return engine !== 'lightpanda';
+}
+
 export function loadSavedHeadlessEngine(): HeadlessEngineId {
   try {
     const val = window.localStorage.getItem(ENGINE_STORAGE_KEY);
-    if (val === 'obscura' || val === 'chromium') return val;
+    if (val === 'obscura' || val === 'chromium' || val === 'lightpanda') return val;
   } catch {
     // ignore storage errors
   }

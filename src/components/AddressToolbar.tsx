@@ -6,10 +6,11 @@ import {
   RotateCw,
 } from 'lucide-react';
 import type { FormEvent } from 'react';
-import type {
-  HeadlessEngineId,
-  HeadlessRenderMode,
-  HeadlessStatusSnapshot,
+import {
+  getHeadlessEngineLabel,
+  type HeadlessEngineId,
+  type HeadlessRenderMode,
+  type HeadlessStatusSnapshot,
 } from '../core/headlessClient';
 import type { ProxyMode, SessionState } from '../core/types';
 import type { HomeWallpaper } from '../core/wallpapers';
@@ -48,6 +49,8 @@ interface AddressToolbarProps {
   wallpapers?: HomeWallpaper[];
   activeWallpaperId?: string;
   onSelectWallpaper?: (id: string) => void;
+  onUploadWallpaper?: (file: File) => Promise<void> | void;
+  onDeleteCustomWallpaper?: (id: string) => void;
 }
 
 const iconButtonClass =
@@ -86,13 +89,15 @@ export function AddressToolbar({
   wallpapers,
   activeWallpaperId,
   onSelectWallpaper,
+  onUploadWallpaper,
+  onDeleteCustomWallpaper,
 }: AddressToolbarProps) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     onSubmitUrl(urlInput);
   };
 
-  const engineLabel = headlessEngine === 'obscura' ? 'Obscura' : 'Chromium';
+  const engineLabel = getHeadlessEngineLabel(headlessEngine);
   const sessionTitle =
     mode === 'headless'
       ? `Headless ${engineLabel} isolated session`
@@ -210,7 +215,6 @@ export function AddressToolbar({
         cookieCount={cookieCount}
         canClearCookies={canClearCookies}
         onClearCookies={onClearCookies}
-        onRotateKey={onRotateKey}
         headlessStatus={headlessStatus}
         headlessEngine={headlessEngine}
         onHeadlessEngineChange={onHeadlessEngineChange}
@@ -223,6 +227,8 @@ export function AddressToolbar({
         wallpapers={wallpapers}
         activeWallpaperId={activeWallpaperId}
         onSelectWallpaper={onSelectWallpaper}
+        onUploadWallpaper={onUploadWallpaper}
+        onDeleteCustomWallpaper={onDeleteCustomWallpaper}
       />
 
       {isLoading && (

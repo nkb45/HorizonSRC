@@ -3,6 +3,7 @@ import express, { Router } from 'express';
 import { config } from '../config.ts';
 import { decryptUrl } from '../crypto/aesGcm.ts';
 import { keyExchangeManager } from '../crypto/keyExchange.ts';
+import type { DomResourceEntry } from '../headless/domMirror.ts';
 import { validateChromiumRequestUrl } from '../headless/headlessGuard.ts';
 import {
   HeadlessError,
@@ -11,12 +12,57 @@ import {
 } from '../headless/headlessManager.ts';
 import type { HeadlessEngineId } from '../headless/headlessTypes.ts';
 import { rewriteCssUrls } from '../proxy/cssRewriter.ts';
-import { fetchWithSsrfGuard } from '../security/ssrfFetcher.ts';
+import { isCacheablePublicAsset, staticAssetCache } from '../proxy/staticCache.ts';
+import { SsrfBlockedError } from '../security/ipGuard.ts';
+import {
+  FetchAbortedError,
+  FetchTimeoutError,
+  fetchWithSsrfGuard,
+  ResponseTooLargeError,
+  type SsrfFetchResponse,
+} from '../security/ssrfFetcher.ts';
+import { InvalidTargetUrlError } from '../security/urlValidator.ts';
 import { logger } from '../utils/logger.ts';
 
 const STOP_TOKEN_MAX_AGE_MS = 60_000;
 const STOP_NONCE_TTL_MS = 120_000;
 const MAX_STOP_NONCES = 2000;
+const POTENTIALLY_UNSAFE_SVG_RE = /<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:|&#/i;
+
+function getAcceptHeaderForResource(resourceType: DomResourceEntry['resourceType']): string {
+  switch (resourceType) {
+    case 'stylesheet':
+      return 'text/css,*/*;q=0.1';
+    case 'image':
+      return 'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8';
+    case 'font':
+      return 'font/woff2,font/woff,application/font-woff2,*/*;q=0.5';
+    case 'media':
+      return 'video/*,audio/*,*/*;q=0.5';
+    default:
+      return '*/*';
+  }
+}
+
+export function classifyDomResourceError(err: unknown): { status: number; code: string; message: string } {
+  if (err instanceof SsrfBlockedError) {
+    return { status: 403, code: 'SSRF_BLOCKED', message: err.message };
+  }
+  if (err instanceof InvalidTargetUrlError) {
+    return { status: 400, code: 'INVALID_URL', message: err.message };
+  }
+  if (err instanceof ResponseTooLargeError) {
+    return { status: 413, code: 'PAYLOAD_TOO_LARGE', message: err.message };
+  }
+  if (err instanceof FetchTimeoutError) {
+    return { status: 504, code: 'UPSTREAM_TIMEOUT', message: err.message };
+  }
+  return {
+    status: 502,
+    code: 'UPSTREAM_ERROR',
+    message: err instanceof Error ? err.message : 'Failed to fetch DOM resource.',
+  };
+}
 
 function getHostCandidates(req: express.Request): string[] {
   return [req.headers['x-forwarded-host'], req.headers.host]
@@ -84,6 +130,10 @@ export function createHeadlessRouter(): Router {
   const router = Router();
   const jsonParser = express.json({ limit: '64kb' });
   const usedStopNonces = new Map<string, number>();
+  const inFlightDomResources = new Map<
+    string,
+    { promise: Promise<SsrfFetchResponse>; activeWaiters: number; controller: AbortController }
+  >();
 
   const pruneStopNonces = (now: number): void => {
     for (const [key, expiresAt] of usedStopNonces.entries()) {
@@ -127,7 +177,7 @@ export function createHeadlessRouter(): Router {
           res.status(400).json({
             ok: false,
             code: 'INVALID_ENGINE',
-            error: 'Unsupported browser engine. Use chromium or obscura.',
+            error: 'Unsupported browser engine. Use chromium, obscura, or lightpanda.',
           });
           return;
         }
@@ -305,7 +355,7 @@ export function createHeadlessRouter(): Router {
         res.status(400).json({
           ok: false,
           code: 'INVALID_ENGINE',
-          error: 'Unsupported browser engine. Use chromium or obscura.',
+          error: 'Unsupported browser engine. Use chromium, obscura, or lightpanda.',
         });
         return;
       }
@@ -428,8 +478,18 @@ export function createHeadlessRouter(): Router {
       return;
     }
 
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    let entryResourceType: DomResourceEntry['resourceType'] = 'other';
+
     try {
       const { session, entry, store } = headlessManager.getDomResource(sessionId, token);
+      entryResourceType = entry.resourceType;
 
       if (session.blockHeavyMedia && entry.resourceType === 'media') {
         res.status(204).end();
@@ -444,45 +504,131 @@ export function createHeadlessRouter(): Router {
 
       // Forward cookies from the headless browser context only server-side (never exposed to client)
       const headers: Record<string, string> = {
-        Accept: '*/*',
+        Accept: getAcceptHeaderForResource(entry.resourceType),
+        'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
         'User-Agent':
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       };
-      if (entry.referer && entry.referer !== 'about:blank') {
-        headers.Referer = entry.referer;
-      }
+      let hadCookies = false;
       try {
         const cookies = await session.context.cookies(entry.url);
         if (cookies.length > 0) {
           headers.Cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+          hadCookies = true;
         }
       } catch {
         // Ignore cookie lookup failures for closed contexts
       }
 
-      const upstream = await fetchWithSsrfGuard(entry.url, {
-        headers,
-        maxBytes: config.maxAssetBytes,
-        timeoutMs: config.proxyTimeoutMs,
-        allowedPorts: config.allowedPorts,
-        maxRedirects: config.maxRedirects,
-      });
+      if (abortController.signal.aborted) return;
 
-      const contentType = (upstream.headers['content-type'] || 'application/octet-stream').toString();
+      let upstream: Pick<SsrfFetchResponse, 'finalUrl' | 'statusCode' | 'contentType' | 'headers' | 'body'> | null =
+        null;
+
+      if (!hadCookies) {
+        const cached = staticAssetCache.get(`dom-raw:${entry.url}`);
+        if (cached) {
+          upstream = {
+            finalUrl: cached.finalUrl || entry.url,
+            statusCode: cached.statusCode,
+            contentType: cached.contentType,
+            headers: { 'content-type': cached.contentType },
+            body: cached.body,
+          };
+        }
+      }
+
+      if (!upstream) {
+        const flightKey = `${hadCookies ? sessionId : 'public'}:${entry.url}`;
+        let inFlight = inFlightDomResources.get(flightKey);
+        if (!inFlight || inFlight.controller.signal.aborted) {
+          const sharedController = new AbortController();
+          const promise = fetchWithSsrfGuard(entry.url, {
+            headers,
+            referer: entry.referer && entry.referer !== 'about:blank' ? entry.referer : undefined,
+            maxBytes: config.maxAssetBytes,
+            timeoutMs: config.proxyTimeoutMs,
+            allowedPorts: config.allowedPorts,
+            maxRedirects: config.maxRedirects,
+            signal: sharedController.signal,
+          }).finally(() => {
+            if (inFlightDomResources.get(flightKey)?.promise === promise) {
+              inFlightDomResources.delete(flightKey);
+            }
+          });
+          inFlight = { promise, activeWaiters: 0, controller: sharedController };
+          inFlightDomResources.set(flightKey, inFlight);
+        }
+
+        inFlight.activeWaiters += 1;
+        let waiterReleased = false;
+        const releaseWaiter = () => {
+          if (waiterReleased) return;
+          waiterReleased = true;
+          inFlight.activeWaiters = Math.max(0, inFlight.activeWaiters - 1);
+          if (inFlight.activeWaiters === 0) {
+            inFlight.controller.abort();
+          }
+        };
+        const onClientAbort = () => releaseWaiter();
+        abortController.signal.addEventListener('abort', onClientAbort, { once: true });
+
+        try {
+          const fetched = await inFlight.promise;
+          if (abortController.signal.aborted) return;
+
+          if (!hadCookies) {
+            const cacheInfo = isCacheablePublicAsset({
+              statusCode: fetched.statusCode,
+              contentType: fetched.contentType,
+              headers: fetched.headers,
+              hadRequestCookies: false,
+              hadAuthorization: false,
+            });
+            if (cacheInfo.cacheable) {
+              staticAssetCache.set(
+                `dom-raw:${entry.url}`,
+                {
+                  statusCode: fetched.statusCode,
+                  contentType: fetched.contentType,
+                  body: fetched.body,
+                  finalUrl: fetched.finalUrl,
+                },
+                cacheInfo.ttlMs
+              );
+            }
+          }
+          upstream = fetched;
+        } finally {
+          abortController.signal.removeEventListener('abort', onClientAbort);
+          if (!waiterReleased) {
+            waiterReleased = true;
+            inFlight.activeWaiters = Math.max(0, inFlight.activeWaiters - 1);
+          }
+        }
+      }
+
+      if (abortController.signal.aborted || !upstream) return;
+
+      const contentType = (upstream.headers['content-type'] || upstream.contentType || 'application/octet-stream').toString();
       const mime = contentType.split(';')[0].trim().toLowerCase();
 
       res.setHeader('Cache-Control', 'private, max-age=120');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Referrer-Policy', 'no-referrer');
 
-      if (mime === 'text/css' || entry.resourceType === 'stylesheet') {
+      if (
+        mime === 'text/css' ||
+        (entry.resourceType === 'stylesheet' &&
+          (mime === 'text/plain' || mime === 'application/octet-stream' || !mime))
+      ) {
         const rewritten = rewriteCssUrls(
           upstream.body.toString('utf8'),
           upstream.finalUrl || entry.url,
           (resolved) =>
             resolved.startsWith('data:')
               ? resolved
-              : store.register(resolved, upstream.finalUrl || entry.url, 'other')
+              : store.register(resolved, upstream!.finalUrl || entry.url, 'other')
         );
         res.setHeader('Content-Type', 'text/css; charset=utf-8');
         res.status(upstream.statusCode).send(rewritten);
@@ -490,21 +636,28 @@ export function createHeadlessRouter(): Router {
       }
 
       if (mime === 'image/svg+xml') {
-        const $ = cheerio.load(upstream.body.toString('utf8'), { xmlMode: true });
-        $('script, foreignObject').remove();
-        $('*').each((_idx, el) => {
-          const attribs = (el as unknown as { attribs?: Record<string, string> }).attribs;
-          if (!attribs) return;
-          for (const attrName of Object.keys(attribs)) {
-            const lower = attrName.toLowerCase();
-            const val = (attribs[attrName] || '').trim().toLowerCase();
-            if (lower.startsWith('on') || val.startsWith('javascript:')) {
-              $(el).removeAttr(attrName);
+        const svgText = upstream.body.toString('utf8');
+        let outSvg: Buffer;
+        if (!POTENTIALLY_UNSAFE_SVG_RE.test(svgText)) {
+          outSvg = upstream.body;
+        } else {
+          const $ = cheerio.load(svgText, { xmlMode: true });
+          $('script, foreignObject').remove();
+          $('*').each((_idx, el) => {
+            const attribs = (el as unknown as { attribs?: Record<string, string> }).attribs;
+            if (!attribs) return;
+            for (const attrName of Object.keys(attribs)) {
+              const lower = attrName.toLowerCase();
+              const val = (attribs[attrName] || '').trim().toLowerCase();
+              if (lower.startsWith('on') || val.startsWith('javascript:')) {
+                $(el).removeAttr(attrName);
+              }
             }
-          }
-        });
+          });
+          outSvg = Buffer.from($.xml(), 'utf8');
+        }
         res.setHeader('Content-Type', 'image/svg+xml');
-        res.status(upstream.statusCode).send(Buffer.from($.xml(), 'utf8'));
+        res.status(upstream.statusCode).send(outSvg);
         return;
       }
 
@@ -515,6 +668,7 @@ export function createHeadlessRouter(): Router {
         mime.startsWith('video/') ||
         mime === 'application/font-woff' ||
         mime === 'application/font-woff2' ||
+        mime === 'application/font-sfnt' ||
         mime === 'application/vnd.ms-fontobject' ||
         mime === 'application/x-font-ttf' ||
         mime === 'application/x-font-woff' ||
@@ -528,7 +682,31 @@ export function createHeadlessRouter(): Router {
       // Block unexpected HTML/JS execution through the asset endpoint
       res.status(415).json({ ok: false, code: 'UNSUPPORTED_MEDIA', error: `Disallowed DOM resource MIME: ${mime}` });
     } catch (err) {
-      sendHeadlessError(res, err);
+      if (err instanceof HeadlessError) {
+        sendHeadlessError(res, err);
+        return;
+      }
+      if (abortController.signal.aborted || err instanceof FetchAbortedError || res.headersSent) {
+        return;
+      }
+      const classified = classifyDomResourceError(err);
+      if (err instanceof FetchTimeoutError) {
+        logger.info('headless.dom_resource.timeout', {
+          resourceType: entryResourceType,
+          timeoutMs: config.proxyTimeoutMs,
+        });
+      } else {
+        logger.info('headless.dom_resource.upstream_failed', {
+          code: classified.code,
+          status: classified.status,
+          resourceType: entryResourceType,
+        });
+      }
+      res.status(classified.status).json({
+        ok: false,
+        code: classified.code,
+        error: classified.message,
+      });
     }
   });
 

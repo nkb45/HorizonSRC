@@ -1,6 +1,8 @@
+import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import path from 'node:path';
 import { getPlatformKey, loadObscura } from 'obscura-node';
 import type { Browser, BrowserContext, CDPSession, Page, Route } from 'playwright';
@@ -46,10 +48,11 @@ const HEAVY_RESOURCE_TYPES = new Set(['media']);
 const REAPER_INTERVAL_MS = 30_000;
 const MAX_TEXT_INPUT_LEN = 2000;
 
-const ENGINE_ORDER: readonly HeadlessEngineId[] = ['chromium', 'obscura'];
+const ENGINE_ORDER: readonly HeadlessEngineId[] = ['chromium', 'obscura', 'lightpanda'];
 const ENGINE_LABELS: Record<HeadlessEngineId, string> = {
   chromium: 'Chromium',
   obscura: 'Obscura',
+  lightpanda: 'Lightpanda',
 };
 
 const KNOWN_CHROMIUM_FALLBACK_PATHS = [
@@ -65,7 +68,7 @@ const SYSTEM_FONT_DIRS = [
 ];
 
 export function isValidHeadlessEngine(value: unknown): value is HeadlessEngineId {
-  return value === 'chromium' || value === 'obscura';
+  return value === 'chromium' || value === 'obscura' || value === 'lightpanda';
 }
 
 export class HeadlessError extends Error {
@@ -101,6 +104,7 @@ export interface HeadlessTabHandle {
   domDeltaCount: number;
   domBytesSent: number;
   domCompatNotifiedUrl: string;
+  screencastFailedLogged: boolean;
 }
 
 export interface FrameConsumer {
@@ -130,6 +134,7 @@ interface HeadlessSession {
   blockHeavyMedia: boolean;
   diagnostics: HeadlessDiagnosticEntry[];
   nextDiagId: number;
+  screencastUnsupportedLogged: boolean;
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -176,9 +181,104 @@ function resolveObscuraExecutable(): string | null {
   return null;
 }
 
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveLightpandaExecutable(): string | null {
+  const overridePath = config.lightpandaExecutablePath;
+  if (overridePath && isExecutableFile(overridePath)) {
+    return overridePath;
+  }
+
+  const binaryName = process.platform === 'win32' ? 'lightpanda.exe' : 'lightpanda';
+  const pathEnv = process.env.PATH || '';
+  const searchDirs = [
+    ...pathEnv.split(path.delimiter).filter(Boolean),
+    '/usr/local/bin',
+    '/usr/bin',
+  ];
+
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, binaryName);
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function allocateFreeLocalPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate ephemeral port for Lightpanda CDP.')));
+        return;
+      }
+      const { port } = addr;
+      srv.close((closeErr) => {
+        if (closeErr) reject(closeErr);
+        else resolve(port);
+      });
+    });
+  });
+}
+
+async function waitForLocalTcpPort(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  shouldAbort: () => string | null
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const abortReason = shouldAbort();
+    if (abortReason) {
+      throw new Error(abortReason);
+    }
+    const connected = await new Promise<boolean>((resolve) => {
+      const socket = net.createConnection({ host, port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        resolve(false);
+      }, 400);
+      if (typeof timer.unref === 'function') timer.unref();
+      socket.once('connect', () => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once('error', () => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(false);
+      });
+    });
+    if (connected) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for Lightpanda CDP on ${host}:${port}.`);
+}
+
 function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
   if (engine === 'obscura') {
     return resolveObscuraExecutable();
+  }
+  if (engine === 'lightpanda') {
+    return resolveLightpandaExecutable();
   }
 
   const overridePath = config.headlessExecutablePath;
@@ -203,17 +303,17 @@ function resolveEngineExecutable(engine: HeadlessEngineId): string | null {
   return null;
 }
 
-interface ObscuraProcessHandle {
+interface CdpProcessHandle {
   endpoint: string;
-  wsEndpoint: string;
-  token: string | undefined;
+  wsEndpoint?: string;
+  token?: string;
   pid: number | undefined;
   close: () => Promise<void>;
 }
 
 interface EngineSlot {
   browser: Browser | null;
-  obscuraHandle: ObscuraProcessHandle | null;
+  processHandle: CdpProcessHandle | null;
   browserLaunching: Promise<Browser> | null;
   closingPromise: Promise<void> | null;
   launchGeneration: number;
@@ -223,7 +323,7 @@ interface EngineSlot {
 function createEmptyEngineSlot(): EngineSlot {
   return {
     browser: null,
-    obscuraHandle: null,
+    processHandle: null,
     browserLaunching: null,
     closingPromise: null,
     launchGeneration: 0,
@@ -235,6 +335,7 @@ class HeadlessBrowserManager {
   private engines: Record<HeadlessEngineId, EngineSlot> = {
     chromium: createEmptyEngineSlot(),
     obscura: createEmptyEngineSlot(),
+    lightpanda: createEmptyEngineSlot(),
   };
   private lastUnavailableReason: string | null = null;
   private sessions = new Map<string, HeadlessSession>();
@@ -342,26 +443,26 @@ class HeadlessBrowserManager {
   private clearEngineSlot(engine: HeadlessEngineId): void {
     const slot = this.engines[engine];
     slot.browser = null;
-    slot.obscuraHandle = null;
+    slot.processHandle = null;
     slot.browserVersion = null;
   }
 
   private async closeBrowserInstance(
     b: Browser | null,
-    obs: ObscuraProcessHandle | null,
+    proc: CdpProcessHandle | null,
     engine: HeadlessEngineId
   ): Promise<void> {
-    if (obs) {
-      // Stop CDP client and Obscura server process in parallel so a hung CDP close never blocks shutdown
+    if (proc) {
+      // Stop CDP client and child server process in parallel so a hung CDP close never blocks shutdown
       await Promise.all([
         b ? withTimeout(b.close(), 1_500) : Promise.resolve(),
-        withTimeout(obs.close(), 4_000),
+        withTimeout(proc.close(), 4_000),
       ]);
-      forceKillPid(obs.pid);
+      forceKillPid(proc.pid);
     } else if (b) {
       await withTimeout(b.close(), 5_000);
     }
-    if (b || obs) {
+    if (b || proc) {
       logger.info('headless.browser.closed', { engine });
     }
   }
@@ -375,13 +476,13 @@ class HeadlessBrowserManager {
     }
 
     const b = slot.browser;
-    const obs = slot.obscuraHandle;
-    if (!b && !obs && !slot.browserVersion) {
+    const proc = slot.processHandle;
+    if (!b && !proc && !slot.browserVersion) {
       return;
     }
     this.clearEngineSlot(engine);
 
-    const task = this.closeBrowserInstance(b, obs, engine);
+    const task = this.closeBrowserInstance(b, proc, engine);
     slot.closingPromise = task;
     try {
       await task;
@@ -406,7 +507,7 @@ class HeadlessBrowserManager {
     if (pendingLaunch) {
       await pendingLaunch.catch(() => {});
     }
-    if (slot.browser || slot.obscuraHandle) {
+    if (slot.browser || slot.processHandle) {
       await this.closeEngine(engine);
     }
   }
@@ -424,11 +525,100 @@ class HeadlessBrowserManager {
     return this.getStatus();
   }
 
+  private async launchLightpandaProcess(
+    execPath: string,
+    generation: number
+  ): Promise<CdpProcessHandle> {
+    const port =
+      config.lightpandaCdpPort > 0
+        ? config.lightpandaCdpPort
+        : await allocateFreeLocalPort();
+    const args = ['serve', '--host', '127.0.0.1', '--port', String(port)];
+    if (config.lightpandaCdpMaxConnections) {
+      args.push('--cdp-max-connections', String(config.lightpandaCdpMaxConnections));
+    }
+
+    const child: ChildProcess = spawn(execPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: false,
+    });
+
+    let stderrTail = '';
+    const appendOutput = (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrTail = (stderrTail + text).slice(-2000);
+    };
+    child.stdout?.on('data', appendOutput);
+    child.stderr?.on('data', appendOutput);
+
+    let spawnError: Error | null = null;
+    child.once('error', (err) => {
+      spawnError = err;
+    });
+
+    let closed = false;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let killTimer: NodeJS.Timeout | undefined;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (killTimer) clearTimeout(killTimer);
+          resolve();
+        };
+        child.once('exit', finish);
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          finish();
+          return;
+        }
+        killTimer = setTimeout(() => {
+          forceKillPid(child.pid);
+          finish();
+        }, 2_000);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+      });
+    };
+
+    try {
+      await waitForLocalTcpPort('127.0.0.1', port, 15_000, () => {
+        if (generation !== this.engines.lightpanda.launchGeneration || this.shuttingDown) {
+          return 'Lightpanda launch was cancelled.';
+        }
+        if (spawnError) {
+          return `Lightpanda spawn error: ${spawnError.message}`;
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          const detail = stderrTail.trim();
+          return detail
+            ? `Lightpanda exited prematurely (${child.exitCode ?? child.signalCode}): ${detail}`
+            : `Lightpanda exited prematurely (${child.exitCode ?? child.signalCode}).`;
+        }
+        return null;
+      });
+    } catch (err) {
+      await close().catch(() => {});
+      forceKillPid(child.pid);
+      throw err;
+    }
+
+    return {
+      endpoint: `ws://127.0.0.1:${port}`,
+      pid: child.pid,
+      close,
+    };
+  }
+
   private async launchEngineInstance(
     engine: HeadlessEngineId,
     execPath: string,
     generation: number
-  ): Promise<{ browser: Browser; obs: ObscuraProcessHandle | null }> {
+  ): Promise<{ browser: Browser; proc: CdpProcessHandle | null }> {
     if (engine === 'obscura') {
       const fontDir = SYSTEM_FONT_DIRS.filter((dir) => fs.existsSync(dir));
       const obs = await loadObscura({
@@ -445,9 +635,26 @@ class HeadlessBrowserManager {
       }
       try {
         const instance = await chromium.connectOverCDP(obs.endpoint, { timeout: 15_000 });
-        return { browser: instance, obs };
+        return { browser: instance, proc: obs };
       } catch (err) {
         await obs.close().catch(() => {});
+        throw err;
+      }
+    }
+
+    if (engine === 'lightpanda') {
+      const proc = await this.launchLightpandaProcess(execPath, generation);
+      if (generation !== this.engines[engine].launchGeneration || this.shuttingDown) {
+        await proc.close().catch(() => {});
+        forceKillPid(proc.pid);
+        throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
+      }
+      try {
+        const instance = await chromium.connectOverCDP(proc.endpoint, { timeout: 15_000 });
+        return { browser: instance, proc };
+      } catch (err) {
+        await proc.close().catch(() => {});
+        forceKillPid(proc.pid);
         throw err;
       }
     }
@@ -499,7 +706,7 @@ class HeadlessBrowserManager {
       args,
       timeout: 25_000,
     });
-    return { browser: instance, obs: null };
+    return { browser: instance, proc: null };
   }
 
   private async ensureBrowser(engine: HeadlessEngineId): Promise<Browser> {
@@ -548,14 +755,14 @@ class HeadlessBrowserManager {
 
     const myGeneration = ++slot.launchGeneration;
     const launchPromise = this.launchEngineInstance(engine, execPath, myGeneration)
-      .then(async ({ browser: instance, obs }) => {
+      .then(async ({ browser: instance, proc }) => {
         if (myGeneration !== slot.launchGeneration || this.shuttingDown) {
-          await this.closeBrowserInstance(instance, obs, engine);
+          await this.closeBrowserInstance(instance, proc, engine);
           throw new HeadlessError('LAUNCH_CANCELLED', 'Browser launch was cancelled.', 409);
         }
 
         slot.browser = instance;
-        slot.obscuraHandle = obs;
+        slot.processHandle = proc;
         slot.browserVersion = instance.version();
         this.lastUnavailableReason = null;
         logger.info('headless.browser.started', {
@@ -570,13 +777,13 @@ class HeadlessBrowserManager {
             shuttingDown: this.shuttingDown,
           });
           if (slot.browser === instance) {
-            const currentObs = slot.obscuraHandle;
+            const currentProc = slot.processHandle;
             this.clearEngineSlot(engine);
-            if (currentObs) {
-              void currentObs.close().catch(() => {});
+            if (currentProc) {
+              void currentProc.close().catch(() => {});
             }
-          } else if (obs) {
-            void obs.close().catch(() => {});
+          } else if (proc) {
+            void proc.close().catch(() => {});
           }
           const affected: HeadlessSession[] = [];
           for (const [sid, sess] of this.sessions.entries()) {
@@ -686,7 +893,7 @@ class HeadlessBrowserManager {
     if (options.engine !== undefined && !isValidHeadlessEngine(options.engine)) {
       throw new HeadlessError(
         'INVALID_ENGINE',
-        'Unsupported browser engine. Use chromium or obscura.',
+        'Unsupported browser engine. Use chromium, obscura, or lightpanda.',
         400
       );
     }
@@ -707,6 +914,14 @@ class HeadlessBrowserManager {
       );
     }
 
+    if (options.replaceActive) {
+      for (const otherEngine of ENGINE_ORDER) {
+        if (otherEngine !== requestedEngine) {
+          await this.destroySessionsForEngine(otherEngine);
+        }
+      }
+    }
+
     const slot = this.engines[requestedEngine];
     if (slot.closingPromise) {
       await slot.closingPromise;
@@ -717,7 +932,7 @@ class HeadlessBrowserManager {
     if (
       this.countSessionsForEngine(requestedEngine) === 0 &&
       !slot.browserLaunching &&
-      (slot.browser || slot.obscuraHandle)
+      (slot.browser || slot.processHandle)
     ) {
       await this.closeEngine(requestedEngine);
     }
@@ -770,6 +985,7 @@ class HeadlessBrowserManager {
         blockHeavyMedia: config.headlessBlockHeavyMedia,
         diagnostics: [],
         nextDiagId: 1,
+        screencastUnsupportedLogged: false,
       };
 
       // Enforce SSRF/DNS validation on EVERY request made by Chromium in this context
@@ -866,7 +1082,7 @@ class HeadlessBrowserManager {
 
   async clearSessionCookies(sessionId: string): Promise<number> {
     const session = this.requireSession(sessionId);
-    await session.context.clearCookies();
+    await session.context.clearCookies().catch(() => {});
     for (const tab of session.tabs.values()) {
       void this.emitTabState(session, tab);
     }
@@ -902,7 +1118,7 @@ class HeadlessBrowserManager {
     const slot = this.engines[session.engine];
     if (
       this.countSessionsForEngine(session.engine) === 0 &&
-      (slot.browser || slot.obscuraHandle || slot.browserLaunching)
+      (slot.browser || slot.processHandle || slot.browserLaunching)
     ) {
       await this.closeEngine(session.engine);
     }
@@ -958,6 +1174,7 @@ class HeadlessBrowserManager {
       domDeltaCount: 0,
       domBytesSent: 0,
       domCompatNotifiedUrl: '',
+      screencastFailedLogged: false,
     };
 
     page.on('framenavigated', (frame) => {
@@ -1170,7 +1387,14 @@ class HeadlessBrowserManager {
   }
 
   async captureScreenshot(sessionId: string, tabId: string): Promise<Buffer> {
-    const { tab } = this.getTab(sessionId, tabId);
+    const { session, tab } = this.getTab(sessionId, tabId);
+    if (!ENGINE_CAPABILITIES[session.engine].screenshot) {
+      throw new HeadlessError(
+        'UNSUPPORTED_RENDER_MODE',
+        `Screenshot mode is not supported on ${ENGINE_LABELS[session.engine]}.`,
+        400
+      );
+    }
     tab.lastActivityAt = Date.now();
     return tab.page.screenshot({
       type: 'jpeg',
@@ -1186,27 +1410,38 @@ class HeadlessBrowserManager {
     consumer: FrameConsumer
   ): Promise<void> {
     const { session, tab } = this.getTab(sessionId, tabId);
+    const caps = ENGINE_CAPABILITIES[session.engine];
     tab.screencastConsumers.add(consumer);
     tab.lastActivityAt = Date.now();
 
     await this.emitTabState(session, tab);
 
-    // Push an immediate snapshot so the user sees the current frame instantly
-    try {
-      const buf = await tab.page.screenshot({
-        type: 'jpeg',
-        quality: config.headlessScreencastQuality,
-        fullPage: false,
-        timeout: 5000,
-      });
-      consumer.onFrame({
-        data: buf.toString('base64'),
-        width: tab.viewport.width,
-        height: tab.viewport.height,
-        ts: Date.now(),
-      });
-    } catch {
-      // page may still be blank/loading
+    // Push an immediate snapshot only when the active engine supports pixel screenshots
+    if (caps.screenshot) {
+      try {
+        const buf = await tab.page.screenshot({
+          type: 'jpeg',
+          quality: config.headlessScreencastQuality,
+          fullPage: false,
+          timeout: 5000,
+        });
+        consumer.onFrame({
+          data: buf.toString('base64'),
+          width: tab.viewport.width,
+          height: tab.viewport.height,
+          ts: Date.now(),
+        });
+      } catch {
+        // page may still be blank/loading
+      }
+    }
+
+    if (!caps.cdpScreencast) {
+      if (!session.screencastUnsupportedLogged) {
+        session.screencastUnsupportedLogged = true;
+        logger.info('headless.screencast.unsupported', { engine: session.engine });
+      }
+      return;
     }
 
     if (!tab.screencastActive) {
@@ -1335,9 +1570,14 @@ class HeadlessBrowserManager {
     // Emit honest compatibility diagnostics once per navigated URL
     if (clean.url && clean.url !== 'about:blank' && tab.domCompatNotifiedUrl !== clean.url) {
       tab.domCompatNotifiedUrl = clean.url;
+      const canScreenshot = ENGINE_CAPABILITIES[session.engine].screenshot;
       const notes: string[] = [];
       if (clean.stats.canvasCount > 0) {
-        notes.push(`${clean.stats.canvasCount} canvas/WebGL element(s) detected (switch to Screenshot mode for pixels)`);
+        notes.push(
+          canScreenshot
+            ? `${clean.stats.canvasCount} canvas/WebGL element(s) detected (switch to Screenshot mode for pixels)`
+            : `${clean.stats.canvasCount} canvas/WebGL element(s) detected (pixel rendering unavailable on ${ENGINE_LABELS[session.engine]})`
+        );
       }
       if (clean.stats.crossOriginIframeCount > 0) {
         notes.push(`${clean.stats.crossOriginIframeCount} cross-origin iframe(s) cannot be mirrored directly`);
@@ -1348,7 +1588,11 @@ class HeadlessBrowserManager {
       if (clean.stats.truncated) {
         const cap = clean.stats.maxNodes ?? 12_000;
         const omitted = clean.stats.omittedNodes ?? 0;
-        notes.push(`Large DOM capped at ${cap} nodes (${omitted} omitted); switch to Screenshot mode for the full page`);
+        notes.push(
+          canScreenshot
+            ? `Large DOM capped at ${cap} nodes (${omitted} omitted); switch to Screenshot mode for the full page`
+            : `Large DOM capped at ${cap} nodes (${omitted} omitted)`
+        );
       }
       if (notes.length > 0) {
         const entry = this.recordDiagnostic(session, 'compat', notes.join('; '));
@@ -1405,6 +1649,13 @@ class HeadlessBrowserManager {
 
   private async startScreencast(session: HeadlessSession, tab: HeadlessTabHandle): Promise<void> {
     if (tab.screencastActive) return;
+    if (!ENGINE_CAPABILITIES[session.engine].cdpScreencast) {
+      if (!session.screencastUnsupportedLogged) {
+        session.screencastUnsupportedLogged = true;
+        logger.info('headless.screencast.unsupported', { engine: session.engine });
+      }
+      return;
+    }
 
     try {
       if (!tab.cdp) {
@@ -1436,12 +1687,15 @@ class HeadlessBrowserManager {
       });
       tab.screencastActive = true;
     } catch (err) {
-      const entry = this.recordDiagnostic(
-        session,
-        'ws',
-        `Screencast unavailable: ${err instanceof Error ? err.message : 'unknown'}`
-      );
-      this.emitDiagnostic(session, tab, entry);
+      if (!tab.screencastFailedLogged) {
+        tab.screencastFailedLogged = true;
+        const entry = this.recordDiagnostic(
+          session,
+          'ws',
+          `Screencast unavailable: ${err instanceof Error ? err.message : 'unknown'}`
+        );
+        this.emitDiagnostic(session, tab, entry);
+      }
     }
   }
 
@@ -1541,8 +1795,8 @@ class HeadlessBrowserManager {
         const h = clamp(cmd.height, MIN_VIEWPORT.height, MAX_VIEWPORT.height);
         if (w === tab.viewport.width && h === tab.viewport.height) return;
         tab.viewport = { width: w, height: h };
-        await tab.page.setViewportSize({ width: w, height: h });
-        if (tab.screencastActive) {
+        await tab.page.setViewportSize({ width: w, height: h }).catch(() => {});
+        if (tab.screencastActive && ENGINE_CAPABILITIES[session.engine].cdpScreencast) {
           await this.stopScreencast(tab);
           await this.startScreencast(session, tab);
         }
@@ -1739,7 +1993,7 @@ class HeadlessBrowserManager {
       if (
         this.countSessionsForEngine(id) === 0 &&
         !slot.browserLaunching &&
-        (slot.browser || slot.obscuraHandle)
+        (slot.browser || slot.processHandle)
       ) {
         logger.info('headless.browser.reaped_orphan', { engine: id });
         await this.closeEngine(id);

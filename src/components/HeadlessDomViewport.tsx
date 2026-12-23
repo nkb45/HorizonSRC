@@ -20,6 +20,7 @@ interface HeadlessDomViewportProps {
   isActive: boolean;
   isLoading: boolean;
   blockHeavyMedia: boolean;
+  canSwitchToScreenshot?: boolean;
   onStateUpdate: (
     tab: HeadlessTabSnapshot,
     cookieCount: number,
@@ -90,6 +91,7 @@ export function HeadlessDomViewport({
   isActive,
   isLoading,
   blockHeavyMedia,
+  canSwitchToScreenshot = true,
   onStateUpdate,
   onToggleBlockMedia,
   onSwitchRenderMode,
@@ -121,6 +123,8 @@ export function HeadlessDomViewport({
   onSwitchRenderModeRef.current = onSwitchRenderMode;
   const onNavStartRef = useRef(onNavStart);
   onNavStartRef.current = onNavStart;
+  const canSwitchToScreenshotRef = useRef(canSwitchToScreenshot);
+  canSwitchToScreenshotRef.current = canSwitchToScreenshot;
 
   const sendCommand = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -183,7 +187,9 @@ export function HeadlessDomViewport({
         label.textContent = `Canvas / WebGL (${w}×${h})`;
         const hint = doc.createElement('span');
         hint.style.cssText = 'font-size:10px;opacity:0.78;';
-        hint.textContent = 'Switch to Screenshot mode to view pixels';
+        hint.textContent = canSwitchToScreenshotRef.current
+          ? 'Switch to Screenshot mode to view pixels'
+          : 'DOM-only engine (no pixel rendering)';
         box.appendChild(label);
         box.appendChild(hint);
         idToNodeRef.current.set(data.id, box);
@@ -954,7 +960,7 @@ export function HeadlessDomViewport({
           <span className="hidden sm:inline">{blockHeavyMedia ? 'Media Off' : 'Media On'}</span>
         </button>
 
-        {onSwitchRenderMode && (
+        {onSwitchRenderMode && canSwitchToScreenshot && (
           <button
             type="button"
             onClick={() => onSwitchRenderMode('screenshot')}

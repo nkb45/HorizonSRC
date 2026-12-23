@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isPublicIp, SsrfBlockedError } from '../security/ipGuard.ts';
-import { fetchWithSsrfGuard, resolveAndValidateDns } from '../security/ssrfFetcher.ts';
+import {
+  FetchAbortedError,
+  fetchWithSsrfGuard,
+  resolveAndValidateAllDns,
+  resolveAndValidateDns,
+} from '../security/ssrfFetcher.ts';
 import { InvalidTargetUrlError, validateTargetUrl } from '../security/urlValidator.ts';
 
 const DEFAULT_PORTS = new Set([80, 443]);
@@ -99,5 +104,45 @@ test('fetchWithSsrfGuard blocks private IP targets before making any connection'
         allowedPorts: DEFAULT_PORTS,
       }),
     SsrfBlockedError
+  );
+});
+
+test('resolveAndValidateAllDns orders IPv4 before IPv6, deduplicates, and rejects split private records', async () => {
+  const ordered = await resolveAndValidateAllDns('cdn.example.com', async () => [
+    { address: '2606:4700:4700::1111', family: 6 },
+    { address: '1.1.1.1', family: 4 },
+    { address: '1.1.1.1', family: 4 },
+    { address: '8.8.8.8', family: 4 },
+  ]);
+  assert.deepEqual(ordered, [
+    { address: '1.1.1.1', family: 4 },
+    { address: '8.8.8.8', family: 4 },
+    { address: '2606:4700:4700::1111', family: 6 },
+  ]);
+
+  await assert.rejects(
+    () =>
+      resolveAndValidateAllDns('split.example.com', async () => [
+        { address: '1.1.1.1', family: 4 },
+        { address: '::1', family: 6 },
+      ]),
+    SsrfBlockedError
+  );
+});
+
+test('fetchWithSsrfGuard immediately rejects with FetchAbortedError when signal is aborted', async () => {
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      fetchWithSsrfGuard('https://example.com/', {
+        timeoutMs: 2000,
+        maxBytes: 1024,
+        maxRedirects: 2,
+        allowedPorts: DEFAULT_PORTS,
+        signal: ac.signal,
+        dnsResolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    FetchAbortedError
   );
 });

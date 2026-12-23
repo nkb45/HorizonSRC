@@ -5,11 +5,19 @@ import { after, before, describe, it } from 'node:test';
 import { encryptUrl } from '../crypto/aesGcm.ts';
 import { keyExchangeManager } from '../crypto/keyExchange.ts';
 import {
+  buildRenderModeStatuses,
+  ENGINE_CAPABILITIES,
+} from '../headless/engineAdapter.ts';
+import {
   sanitizeDiagnosticText,
   validateChromiumRequestUrl,
   validateHeadlessNavigationUrl,
 } from '../headless/headlessGuard.ts';
-import { HeadlessError, headlessManager } from '../headless/headlessManager.ts';
+import {
+  HeadlessError,
+  headlessManager,
+  isValidHeadlessEngine,
+} from '../headless/headlessManager.ts';
 import { createHeadlessRouter } from '../routes/headlessRoutes.ts';
 import express from 'express';
 
@@ -110,16 +118,49 @@ describe('headlessRoutes & /api/health', () => {
     });
     assert.equal(resSame.status, 200);
   });
-  it('lists chromium and obscura engines and rejects unsupported engine IDs cleanly', async () => {
+  it('lists chromium, obscura, and lightpanda engines, gates Lightpanda screenshot mode, and rejects unsupported engine IDs cleanly', async () => {
+    assert.equal(isValidHeadlessEngine('chromium'), true);
+    assert.equal(isValidHeadlessEngine('obscura'), true);
+    assert.equal(isValidHeadlessEngine('lightpanda'), true);
+    assert.equal(isValidHeadlessEngine('firefox'), false);
+
+    assert.equal(ENGINE_CAPABILITIES.lightpanda.screenshot, false);
+    assert.equal(ENGINE_CAPABILITIES.lightpanda.cdpScreencast, false);
+    assert.equal(ENGINE_CAPABILITIES.lightpanda.domRendering, true);
+
+    const lpRenderWhenAvailable = buildRenderModeStatuses('lightpanda', true, null);
+    assert.equal(lpRenderWhenAvailable.dom.available, true);
+    assert.equal(lpRenderWhenAvailable.screenshot.available, false);
+    assert.ok(lpRenderWhenAvailable.screenshot.reason);
+
     const statusRes = await fetch(`${baseUrl}/api/headless/status`, {
       headers: { Origin: baseUrl },
     });
     assert.equal(statusRes.status, 200);
     const body = (await statusRes.json()) as {
-      status: { engines: Array<{ id: string; available: boolean; streamingMode: string }> };
+      status: {
+        engines: Array<{
+          id: string;
+          available: boolean;
+          streamingMode: string;
+          capabilities: { screenshot: boolean; cdpScreencast: boolean; domRendering: boolean };
+          renderModes: {
+            dom: { available: boolean };
+            screenshot: { available: boolean; reason: string | null };
+          };
+        }>;
+      };
     };
     const ids = body.status.engines.map((e) => e.id);
-    assert.deepEqual(ids, ['chromium', 'obscura']);
+    assert.deepEqual(ids, ['chromium', 'obscura', 'lightpanda']);
+
+    const lpEngine = body.status.engines.find((e) => e.id === 'lightpanda');
+    assert.ok(lpEngine, 'lightpanda must be present in status.engines');
+    assert.equal(lpEngine.capabilities.screenshot, false);
+    assert.equal(lpEngine.capabilities.cdpScreencast, false);
+    assert.equal(lpEngine.capabilities.domRendering, true);
+    assert.equal(lpEngine.renderModes.screenshot.available, false);
+    assert.equal(lpEngine.renderModes.dom.available, lpEngine.available);
 
     for (const unsupported of ['firefox', 'webkit', 'edge-invalid']) {
       const badEngineRes = await fetch(`${baseUrl}/api/headless/session`, {
@@ -128,6 +169,8 @@ describe('headlessRoutes & /api/health', () => {
         body: JSON.stringify({ engine: unsupported }),
       });
       assert.equal(badEngineRes.status, 400);
+      const errBody = (await badEngineRes.json()) as { code?: string };
+      assert.equal(errBody.code, 'INVALID_ENGINE');
     }
   });
 
@@ -232,6 +275,35 @@ describe('headlessRoutes & /api/health', () => {
     } finally {
       keyExchangeManager.revokeSession(completed.sessionId);
     }
+  });
+
+  it('classifies /api/headless/dom/resource timeouts and upstream errors without 500 HEADLESS_ERROR', async () => {
+    const { classifyDomResourceError } = await import('../routes/headlessRoutes.ts');
+    const { FetchTimeoutError, ResponseTooLargeError } = await import('../security/ssrfFetcher.ts');
+    const { SsrfBlockedError } = await import('../security/ipGuard.ts');
+    const { InvalidTargetUrlError } = await import('../security/urlValidator.ts');
+
+    const timeout = classifyDomResourceError(
+      new FetchTimeoutError('Upstream request timed out after 10000ms')
+    );
+    assert.equal(timeout.status, 504);
+    assert.equal(timeout.code, 'UPSTREAM_TIMEOUT');
+
+    const tooLarge = classifyDomResourceError(new ResponseTooLargeError('Too big'));
+    assert.equal(tooLarge.status, 413);
+    assert.equal(tooLarge.code, 'PAYLOAD_TOO_LARGE');
+
+    const ssrf = classifyDomResourceError(new SsrfBlockedError('Blocked IP'));
+    assert.equal(ssrf.status, 403);
+    assert.equal(ssrf.code, 'SSRF_BLOCKED');
+
+    const badUrl = classifyDomResourceError(new InvalidTargetUrlError('Bad URL'));
+    assert.equal(badUrl.status, 400);
+    assert.equal(badUrl.code, 'INVALID_URL');
+
+    const generic = classifyDomResourceError(new Error('ECONNRESET'));
+    assert.equal(generic.status, 502);
+    assert.equal(generic.code, 'UPSTREAM_ERROR');
   });
 });
 
@@ -441,6 +513,52 @@ describe('headlessManager real Chromium integration', () => {
     } finally {
       await headlessManager.destroySession(obsSession.sessionId);
       await headlessManager.destroySession(chrSession.sessionId);
+    }
+
+    const afterStatus = headlessManager.getStatus();
+    assert.equal(afterStatus.activeSessions, 0);
+    assert.equal(afterStatus.browserRunning, false);
+    assert.equal(afterStatus.activeEngine, null);
+  });
+
+  it('launches Lightpanda engine in DOM-only mode, blocks screenshot/screencast safely, and cleans up', async (t) => {
+    const lpInfo = headlessManager.getStatus().engines.find((e) => e.id === 'lightpanda');
+    if (!lpInfo?.available) {
+      t.skip(lpInfo?.unavailableReason || 'Lightpanda binary not installed');
+      return;
+    }
+
+    const lpSession = await headlessManager.createSession({ engine: 'lightpanda', replaceActive: true });
+    try {
+      assert.equal(lpSession.engine, 'lightpanda');
+      const tab = await headlessManager.createTab(lpSession.sessionId);
+
+      await assert.rejects(
+        () => headlessManager.navigateTab(lpSession.sessionId, tab.tabId, 'http://127.0.0.1:80/'),
+        (err: unknown) => err instanceof HeadlessError && err.code === 'URL_BLOCKED'
+      );
+
+      await assert.rejects(
+        () => headlessManager.captureScreenshot(lpSession.sessionId, tab.tabId),
+        (err: unknown) => err instanceof HeadlessError && err.code === 'UNSUPPORTED_RENDER_MODE'
+      );
+
+      let frameCalls = 0;
+      const noopConsumer = {
+        onFrame: () => {
+          frameCalls += 1;
+        },
+        onState: () => {},
+        onDiagnostic: () => {},
+        onError: () => {},
+      };
+      await headlessManager.attachConsumer(lpSession.sessionId, tab.tabId, noopConsumer);
+      const tabHandle = headlessManager.getTab(lpSession.sessionId, tab.tabId);
+      assert.equal(tabHandle.tab.screencastActive, false);
+      assert.equal(frameCalls, 0);
+      await headlessManager.detachConsumer(lpSession.sessionId, tab.tabId, noopConsumer);
+    } finally {
+      await headlessManager.destroySession(lpSession.sessionId);
     }
 
     const afterStatus = headlessManager.getStatus();

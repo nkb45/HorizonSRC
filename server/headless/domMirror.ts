@@ -178,10 +178,22 @@ function resolveHttpUrl(raw: string, baseUrl: string): string | null {
   }
 }
 
-function guessResourceType(tag: string, rel: string | undefined): DomResourceEntry['resourceType'] {
+function guessResourceType(
+  tag: string,
+  rel: string | undefined,
+  asAttr?: string | undefined
+): DomResourceEntry['resourceType'] {
   if (tag === 'link') {
     const r = (rel || '').toLowerCase();
-    if (r.includes('stylesheet') || r.includes('preload')) return 'stylesheet';
+    const asLower = (asAttr || '').toLowerCase();
+    if (r.includes('stylesheet')) return 'stylesheet';
+    if (r.includes('preload') || r.includes('prefetch')) {
+      if (asLower === 'style') return 'stylesheet';
+      if (asLower === 'font') return 'font';
+      if (asLower === 'image') return 'image';
+      if (asLower === 'video' || asLower === 'audio') return 'media';
+      return 'other';
+    }
     if (r.includes('icon')) return 'image';
   }
   if (tag === 'img' || tag === 'image' || tag === 'source') return 'image';
@@ -293,7 +305,7 @@ function sanitizeAttrs(
         if (resolved.startsWith('data:') && resolved.length > MAX_DATA_URI_CHARS) continue;
         out[k] = resolved.startsWith('data:')
           ? resolved
-          : store.register(resolved, baseUrl, guessResourceType(tag, rel));
+          : store.register(resolved, baseUrl, guessResourceType(tag, rel, rawAttrs.as));
         continue;
       }
       const resolved = resolveHttpUrl(trimmed, baseUrl);
@@ -305,7 +317,7 @@ function sanitizeAttrs(
         const hashIdx = resolved.indexOf('#');
         const withoutHash = hashIdx === -1 ? resolved : resolved.slice(0, hashIdx);
         const hash = hashIdx === -1 ? '' : resolved.slice(hashIdx);
-        out[k] = `${store.register(withoutHash, baseUrl, guessResourceType(tag, rel))}${hash}`;
+        out[k] = `${store.register(withoutHash, baseUrl, guessResourceType(tag, rel, rawAttrs.as))}${hash}`;
       }
       continue;
     }

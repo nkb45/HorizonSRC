@@ -18,11 +18,14 @@ services:
         value: "true"
       - key: HEADLESS_ENABLED
         value: "true"
-      # Default engine: chromium | obscura (strictly 1 engine runs at a time)
+      # Default engine: chromium | obscura | lightpanda (strictly 1 engine runs at a time)
       - key: HEADLESS_DEFAULT_ENGINE
         value: chromium
       - key: OBSCURA_STEALTH
         value: "true"
+      # Lightpanda CDP port (0 allocates a free local port dynamically)
+      - key: LIGHTPANDA_CDP_PORT
+        value: "0"
       # Keep Chromium sandbox enabled by default.
       # Only set to "true" if your host container lacks unprivileged user namespaces and Chromium fails to launch.
       - key: HEADLESS_NO_SANDBOX

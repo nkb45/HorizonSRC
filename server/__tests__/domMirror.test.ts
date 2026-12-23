@@ -388,4 +388,48 @@ describe('headlessManager DOM Rendering Mode (4-combination matrix)', () => {
       await headlessManager.destroySession(session.sessionId);
     }
   });
+
+  it('classifies <link rel="preload" as="font"> as font rather than stylesheet', async () => {
+    const { SessionDomResourceStore, sanitizeDomNode } = await import('../headless/domMirror.ts');
+    const store = new SessionDomResourceStore('test-session');
+    const sanitized = sanitizeDomNode(
+      {
+        k: 'el',
+        id: 1,
+        tag: 'head',
+        children: [
+          {
+            k: 'el',
+            id: 2,
+            tag: 'link',
+            attrs: {
+              rel: 'preload',
+              as: 'font',
+              href: 'https://cdn.example.com/font.woff2',
+            },
+          },
+          {
+            k: 'el',
+            id: 3,
+            tag: 'link',
+            attrs: {
+              rel: 'preload',
+              as: 'style',
+              href: 'https://cdn.example.com/app.css',
+            },
+          },
+        ],
+      },
+      'https://example.com/',
+      store
+    );
+    assert.ok(sanitized && sanitized.k === 'el' && sanitized.children);
+    const fontHref = (sanitized.children[0] as { attrs?: Record<string, string> }).attrs?.href || '';
+    const styleHref = (sanitized.children[1] as { attrs?: Record<string, string> }).attrs?.href || '';
+    const fontToken = new URL(`http://localhost${fontHref}`).searchParams.get('r') || '';
+    const styleToken = new URL(`http://localhost${styleHref}`).searchParams.get('r') || '';
+    assert.equal(store.get(fontToken)?.resourceType, 'font');
+    assert.equal(store.get(styleToken)?.resourceType, 'stylesheet');
+  });
 });
+

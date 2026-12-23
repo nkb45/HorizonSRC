@@ -1,4 +1,4 @@
-export type HeadlessEngineId = 'chromium' | 'obscura';
+export type HeadlessEngineId = 'chromium' | 'obscura' | 'lightpanda';
 export type HeadlessRenderMode = 'dom' | 'screenshot';
 
 export interface HeadlessEngineCapabilities {

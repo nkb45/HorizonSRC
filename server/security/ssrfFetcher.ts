@@ -29,6 +29,8 @@ export interface SsrfFetchOptions {
   body?: Buffer;
   cookieJar?: SessionCookieJar;
   signal?: AbortSignal;
+  /** Optional validated http/https Referer explicitly provided by server callers */
+  referer?: string;
   /** Keep upstream Content-Encoding untouched only when explicitly requested */
   preserveEncoding?: boolean;
   /** Disable idle socket timeout (for SSE streams) while keeping connect/header timeout */
@@ -79,6 +81,13 @@ export class ConcurrencyLimitError extends Error {
   }
 }
 
+export class FetchAbortedError extends Error {
+  constructor(message: string = 'Request aborted') {
+    super(message);
+    this.name = 'FetchAbortedError';
+  }
+}
+
 const defaultDnsResolver: DnsResolver = (hostname: string) =>
   dns.promises.lookup(hostname, { all: true, verbatim: true });
 
@@ -88,6 +97,7 @@ const DNS_CACHE_MAX_ENTRIES = 500;
 interface DnsCacheEntry {
   records: LookupAddress[];
   target: DnsResolvedTarget;
+  targets: DnsResolvedTarget[];
   expiresAt: number;
 }
 
@@ -113,15 +123,33 @@ const keepAliveHttpsAgent = new https.Agent({
   scheduling: 'lifo',
 });
 
-export async function resolveAndValidateDns(
+function buildOrderedPublicTargets(records: LookupAddress[]): DnsResolvedTarget[] {
+  const seen = new Set<string>();
+  const ipv4: DnsResolvedTarget[] = [];
+  const ipv6: DnsResolvedTarget[] = [];
+
+  for (const record of records) {
+    const family: 4 | 6 = record.family === 6 ? 6 : 4;
+    const key = `${family}:${record.address}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry: DnsResolvedTarget = { address: record.address, family };
+    if (family === 4) ipv4.push(entry);
+    else ipv6.push(entry);
+  }
+
+  return [...ipv4, ...ipv6];
+}
+
+export async function resolveAndValidateAllDns(
   hostname: string,
   dnsResolver: DnsResolver = defaultDnsResolver
-): Promise<DnsResolvedTarget> {
+): Promise<DnsResolvedTarget[]> {
   const bare = hostname.replace(/^\[|\]$/g, '');
   const ipVersion = net.isIP(bare);
   if (ipVersion === 4 || ipVersion === 6) {
     assertPublicIp(bare);
-    return { address: bare, family: ipVersion };
+    return [{ address: bare, family: ipVersion }];
   }
 
   const useCache = dnsResolver === defaultDnsResolver;
@@ -137,7 +165,7 @@ export async function resolveAndValidateDns(
       // LRU touch
       dnsCache.delete(cacheKey);
       dnsCache.set(cacheKey, cached);
-      return cached.target;
+      return cached.targets;
     }
     if (cached) {
       dnsCache.delete(cacheKey);
@@ -161,12 +189,8 @@ export async function resolveAndValidateDns(
     assertPublicIp(record.address);
   }
 
-  // Prefer IPv4 when available for broader upstream compatibility
-  const preferred = records.find((r) => r.family === 4) ?? records[0];
-  const target: DnsResolvedTarget = {
-    address: preferred.address,
-    family: preferred.family === 6 ? 6 : 4,
-  };
+  const targets = buildOrderedPublicTargets(records);
+  const target = targets[0];
 
   if (useCache) {
     if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
@@ -176,11 +200,20 @@ export async function resolveAndValidateDns(
     dnsCache.set(cacheKey, {
       records,
       target,
+      targets,
       expiresAt: now + DNS_CACHE_TTL_MS,
     });
   }
 
-  return target;
+  return targets;
+}
+
+export async function resolveAndValidateDns(
+  hostname: string,
+  dnsResolver: DnsResolver = defaultDnsResolver
+): Promise<DnsResolvedTarget> {
+  const targets = await resolveAndValidateAllDns(hostname, dnsResolver);
+  return targets[0];
 }
 
 function createByteLimiter(maxBytes: number): Transform {
@@ -269,18 +302,40 @@ function createDecompressedStream(
 
 function readStreamToBuffer(
   stream: NodeJS.ReadableStream,
-  res: http.IncomingMessage
+  res: http.IncomingMessage,
+  req?: http.ClientRequest,
+  signal?: AbortSignal
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let settled = false;
 
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       res.destroy();
+      if (req && !req.destroyed) req.destroy();
       reject(err);
     };
+
+    const onAbort = () => {
+      fail(new FetchAbortedError());
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        fail(new FetchAbortedError());
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     stream.on('data', (chunk: Buffer) => {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -288,6 +343,7 @@ function readStreamToBuffer(
     stream.on('end', () => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks));
     });
     stream.on('error', fail);
@@ -318,6 +374,18 @@ const FORBIDDEN_FORWARD_HEADERS = new Set([
   'x-real-ip',
 ]);
 
+function sanitizeExplicitReferer(rawReferer: string | undefined): string | null {
+  if (!rawReferer || /[\r\n\0]/.test(rawReferer)) return null;
+  try {
+    const parsed = new URL(rawReferer.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function buildSafeUpstreamHeaders(
   targetUrl: URL,
   customHeaders: Record<string, string> | undefined,
@@ -325,7 +393,8 @@ function buildSafeUpstreamHeaders(
   cookieHeader: string | null,
   preserveEncoding: boolean,
   isStreamingEvent: boolean,
-  useKeepAlive: boolean
+  useKeepAlive: boolean,
+  explicitReferer?: string
 ): Record<string, string> {
   const out: Record<string, string> = {
     Host: targetUrl.host,
@@ -349,6 +418,11 @@ function buildSafeUpstreamHeaders(
     }
   }
 
+  const safeReferer = sanitizeExplicitReferer(explicitReferer);
+  if (safeReferer) {
+    out.Referer = safeReferer;
+  }
+
   if (body && body.length > 0) {
     out['Content-Length'] = String(body.length);
   }
@@ -360,6 +434,30 @@ function buildSafeUpstreamHeaders(
   return out;
 }
 
+class ConnectPhaseTimeoutError extends FetchTimeoutError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConnectPhaseTimeoutError';
+  }
+}
+
+const RETRYABLE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+]);
+
+function isRetryableConnectFailure(err: unknown): boolean {
+  if (err instanceof ConnectPhaseTimeoutError) return true;
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = String((err as { code?: unknown }).code || '');
+    return RETRYABLE_CONNECT_ERROR_CODES.has(code);
+  }
+  return false;
+}
+
 function singlePinnedRequest(
   targetUrl: URL,
   pinned: DnsResolvedTarget,
@@ -369,11 +467,12 @@ function singlePinnedRequest(
   body: Buffer | undefined,
   signal?: AbortSignal,
   isStreamingEvent?: boolean,
-  useKeepAlive: boolean = true
+  useKeepAlive: boolean = true,
+  connectTimeoutMs?: number
 ): Promise<{ req: http.ClientRequest; res: http.IncomingMessage }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('Request aborted'));
+      reject(new FetchAbortedError());
       return;
     }
 
@@ -403,6 +502,14 @@ function singlePinnedRequest(
       }
     };
 
+    const effectiveConnectTimeoutMs =
+      connectTimeoutMs && connectTimeoutMs > 0 && connectTimeoutMs < timeoutMs
+        ? connectTimeoutMs
+        : timeoutMs;
+
+    let socketConnected = false;
+    let settled = false;
+
     const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
     const requestOptions: https.RequestOptions & { autoSelectFamily?: boolean } = {
       protocol: targetUrl.protocol,
@@ -410,7 +517,7 @@ function singlePinnedRequest(
       port,
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method,
-      timeout: timeoutMs,
+      timeout: effectiveConnectTimeoutMs,
       agent: useKeepAlive ? (isHttps ? keepAliveHttpsAgent : keepAliveHttpAgent) : false,
       lookup: pinnedLookup as unknown as net.LookupFunction,
       autoSelectFamily: false,
@@ -419,27 +526,55 @@ function singlePinnedRequest(
     };
 
     const req = transport.request(requestOptions, (res) => {
+      settled = true;
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
       if (isStreamingEvent) {
         req.setTimeout(0);
+      } else if (effectiveConnectTimeoutMs < timeoutMs) {
+        req.setTimeout(timeoutMs);
       }
       resolve({ req, res });
     });
 
+    req.once('socket', (socket) => {
+      if (!socket.connecting) {
+        socketConnected = true;
+        if (!isStreamingEvent && effectiveConnectTimeoutMs < timeoutMs) {
+          req.setTimeout(timeoutMs);
+        }
+        return;
+      }
+      socket.once('connect', () => {
+        socketConnected = true;
+        if (!settled && !isStreamingEvent && effectiveConnectTimeoutMs < timeoutMs) {
+          req.setTimeout(timeoutMs);
+        }
+      });
+    });
+
     const onAbort = () => {
-      req.destroy(new Error('Request aborted'));
+      req.destroy(new FetchAbortedError());
     };
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
     req.on('timeout', () => {
+      if (!socketConnected && effectiveConnectTimeoutMs < timeoutMs) {
+        req.destroy(
+          new ConnectPhaseTimeoutError(
+            `Upstream connect timed out after ${effectiveConnectTimeoutMs}ms`
+          )
+        );
+        return;
+      }
       req.destroy(new FetchTimeoutError(`Upstream request timed out after ${timeoutMs}ms`));
     });
 
     req.on('error', (err) => {
+      settled = true;
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
@@ -488,7 +623,7 @@ async function executePinnedWithRedirects(
 
   while (true) {
     if (options.signal?.aborted) {
-      throw new Error('Request aborted');
+      throw new FetchAbortedError();
     }
 
     const remainingMs = deadline - Date.now();
@@ -497,7 +632,7 @@ async function executePinnedWithRedirects(
     }
 
     const parsedUrl = validateTargetUrl(currentUrl, options.allowedPorts);
-    const pinnedTarget = await resolveAndValidateDns(parsedUrl.hostname, options.dnsResolver);
+    const pinnedTargets = await resolveAndValidateAllDns(parsedUrl.hostname, options.dnsResolver);
 
     const useKeepAlive = !options.dnsResolver && !options.isStreamingEvent;
     const cookieHeader = options.cookieJar ? options.cookieJar.getCookieHeader(parsedUrl) : null;
@@ -508,20 +643,58 @@ async function executePinnedWithRedirects(
       cookieHeader,
       Boolean(options.preserveEncoding),
       Boolean(options.isStreamingEvent),
-      useKeepAlive
+      useKeepAlive,
+      options.referer
     );
 
-    const { req, res } = await singlePinnedRequest(
-      parsedUrl,
-      pinnedTarget,
-      remainingMs,
-      currentMethod,
-      upstreamHeaders,
-      currentBody,
-      options.signal,
-      options.isStreamingEvent,
-      useKeepAlive
-    );
+    let req!: http.ClientRequest;
+    let res!: http.IncomingMessage;
+    let lastConnectErr: unknown = null;
+
+    for (let i = 0; i < pinnedTargets.length; i++) {
+      if (options.signal?.aborted) {
+        throw new FetchAbortedError();
+      }
+      const attemptRemainingMs = deadline - Date.now();
+      if (attemptRemainingMs <= 0) {
+        throw new FetchTimeoutError('Request exceeded total timeout deadline');
+      }
+      const hasMoreTargets = i < pinnedTargets.length - 1;
+      const connectTimeoutMs = hasMoreTargets
+        ? Math.min(
+            attemptRemainingMs,
+            Math.max(2_000, Math.floor(attemptRemainingMs / Math.min(pinnedTargets.length - i, 3)))
+          )
+        : undefined;
+
+      try {
+        const result = await singlePinnedRequest(
+          parsedUrl,
+          pinnedTargets[i],
+          attemptRemainingMs,
+          currentMethod,
+          upstreamHeaders,
+          currentBody,
+          options.signal,
+          options.isStreamingEvent,
+          useKeepAlive,
+          connectTimeoutMs
+        );
+        req = result.req;
+        res = result.res;
+        lastConnectErr = null;
+        break;
+      } catch (err) {
+        lastConnectErr = err;
+        if (!hasMoreTargets || !isRetryableConnectFailure(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (lastConnectErr) {
+      throw lastConnectErr;
+    }
     const statusCode = res.statusCode ?? 0;
 
     // Store upstream Set-Cookie headers inside the isolated session jar on every hop
@@ -597,7 +770,7 @@ export async function fetchWithSsrfGuard(
   initialUrl: string,
   options: SsrfFetchOptions
 ): Promise<SsrfFetchResponse> {
-  const { finalUrl, method, res, headers } = await executePinnedWithRedirects(initialUrl, options);
+  const { finalUrl, method, req, res, headers } = await executePinnedWithRedirects(initialUrl, options);
   const statusCode = res.statusCode ?? 0;
   const statusText = res.statusMessage || '';
   const contentType = headers['content-type'] || 'application/octet-stream';
@@ -616,7 +789,7 @@ export async function fetchWithSsrfGuard(
       }
     }
     const { stream } = createDecompressedStream(res, options.maxBytes, Boolean(options.preserveEncoding));
-    body = await readStreamToBuffer(stream, res);
+    body = await readStreamToBuffer(stream, res, req, options.signal);
   }
 
   return {

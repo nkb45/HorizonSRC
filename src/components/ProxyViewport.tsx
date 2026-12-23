@@ -1,10 +1,23 @@
 import { AlertCircle, CornerDownLeft, Github, X } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
-import type { HeadlessRenderMode, HeadlessTabSnapshot } from '../core/headlessClient';
+import { type FormEvent, useEffect, useState } from 'react';
+import {
+  getHeadlessEngineLabel,
+  type HeadlessEngineId,
+  type HeadlessRenderMode,
+  type HeadlessStatusSnapshot,
+  type HeadlessTabSnapshot,
+  isScreenshotSupported,
+} from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
+import {
+  createInitialTypewriterState,
+  getTypewriterDelayMs,
+  getVisiblePromptText,
+  HOME_PROMPT_SAMPLES,
+  stepTypewriter,
+} from '../core/typewriterPrompt';
 import { HeadlessDomViewport } from './HeadlessDomViewport';
 import { HeadlessViewport } from './HeadlessViewport';
-import { HomeInfoDialog } from './HomeInfoDialog';
 
 interface ProxyViewportProps {
   tabs: BrowserTab[];
@@ -18,13 +31,19 @@ interface ProxyViewportProps {
   onIframeLoad?: (tabId: string) => void;
   onDismissTabError?: (tabId: string) => void;
   onDismissSessionError?: () => void;
+  onRotateKey?: () => void;
+  isRotatingKey?: boolean;
+  onModeChange?: (mode: ProxyMode) => void;
+  headlessStatus?: HeadlessStatusSnapshot | null;
   headlessSessionId?: string | null;
+  headlessEngine?: HeadlessEngineId;
+  onHeadlessEngineChange?: (engine: HeadlessEngineId) => void;
   headlessRenderMode?: HeadlessRenderMode;
   headlessEngineLabel?: string;
   headlessBlockMedia?: boolean;
   headlessTabMap?: Record<string, string>;
   headlessTabSessions?: Record<string, string>;
-  headlessTabEngines?: Record<string, string>;
+  headlessTabEngines?: Record<string, HeadlessEngineId>;
   onHeadlessStateUpdate?: (
     unifiedTabId: string,
     tab: HeadlessTabSnapshot,
@@ -51,7 +70,13 @@ export function ProxyViewport({
   onIframeLoad,
   onDismissTabError,
   onDismissSessionError,
+  onRotateKey,
+  isRotatingKey = false,
+  onModeChange,
+  headlessStatus = null,
   headlessSessionId = null,
+  headlessEngine = 'chromium',
+  onHeadlessEngineChange,
   headlessRenderMode = 'dom',
   headlessEngineLabel = 'Chromium',
   headlessBlockMedia = true,
@@ -65,7 +90,34 @@ export function ProxyViewport({
   onHeadlessError,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
-  const [infoOpen, setInfoOpen] = useState(false);
+  const [isHomeFocused, setIsHomeFocused] = useState(false);
+  const [typewriter, setTypewriter] = useState(() => createInitialTypewriterState(0));
+
+  const isHomeScreenVisible = !activeTab.proxySrc;
+  const shouldAnimatePrompt = isHomeScreenVisible && !isHomeFocused && homeUrl.length === 0;
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  useEffect(() => {
+    if (!shouldAnimatePrompt || prefersReducedMotion) return;
+
+    const delay = getTypewriterDelayMs(typewriter);
+    const timer = window.setTimeout(() => {
+      setTypewriter((prev) => stepTypewriter(prev, HOME_PROMPT_SAMPLES));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [prefersReducedMotion, shouldAnimatePrompt, typewriter]);
+
+  useEffect(() => {
+    if (!shouldAnimatePrompt) {
+      setTypewriter((prev) => createInitialTypewriterState(prev.phraseIndex));
+    }
+  }, [shouldAnimatePrompt]);
+
+  const animatedPromptText = prefersReducedMotion
+    ? HOME_PROMPT_SAMPLES[0]
+    : getVisiblePromptText(typewriter, HOME_PROMPT_SAMPLES);
 
   const handleHomeSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -145,24 +197,37 @@ export function ProxyViewport({
               <label htmlFor="horizon-home-url-input" className="sr-only">
                 Search or enter URL
               </label>
-              <input
-                id="horizon-home-url-input"
-                type="text"
-                value={homeUrl}
-                onChange={(e) => setHomeUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    if (!homeUrl.trim()) return;
-                    onQuickNavigate(homeUrl, 'html');
-                    setHomeUrl('');
-                  }
-                }}
-                placeholder="Search or URL"
-                autoComplete="off"
-                spellCheck={false}
-                className="h-full min-w-0 flex-1 bg-transparent px-1 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/68 focus:outline-none"
-              />
+              <div className="relative flex h-full min-w-0 flex-1 items-center">
+                <input
+                  id="horizon-home-url-input"
+                  type="text"
+                  value={homeUrl}
+                  onChange={(e) => setHomeUrl(e.target.value)}
+                  onFocus={() => setIsHomeFocused(true)}
+                  onBlur={() => setIsHomeFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      if (!homeUrl.trim()) return;
+                      onQuickNavigate(homeUrl, 'html');
+                      setHomeUrl('');
+                    }
+                  }}
+                  placeholder={isHomeFocused ? 'Search or URL' : ''}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="relative z-10 h-full w-full min-w-0 bg-transparent px-1 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/55 focus:outline-none"
+                />
+                {shouldAnimatePrompt && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 right-1 left-1 flex items-center overflow-hidden font-mono text-sm whitespace-nowrap text-white/58 select-none"
+                  >
+                    <span>{animatedPromptText}</span>
+                    <span className="typewriter-caret ml-[1px] inline-block h-[1.05em] w-[1.5px] shrink-0 bg-white/60" />
+                  </span>
+                )}
+              </div>
               <button
                 type="submit"
                 disabled={!isReady}
@@ -174,8 +239,123 @@ export function ProxyViewport({
               </button>
             </form>
 
+            {onModeChange && (() => {
+              const engineList = headlessStatus?.engines ?? [
+                { id: 'chromium' as const, label: 'Chromium', available: true, running: false, unavailableReason: null },
+                { id: 'obscura' as const, label: 'Obscura', available: true, running: false, unavailableReason: null },
+                { id: 'lightpanda' as const, label: 'Lightpanda', available: true, running: false, unavailableReason: null },
+              ];
+              const selectedEngInfo = headlessStatus?.engines.find((e) => e.id === headlessEngine);
+              const screenshotUnsupported =
+                selectedEngInfo?.capabilities
+                  ? !selectedEngInfo.capabilities.screenshot
+                  : selectedEngInfo?.renderModes?.screenshot
+                    ? !selectedEngInfo.renderModes.screenshot.available
+                    : headlessEngine === 'lightpanda';
+
+              return (
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-0.5 text-[11px]">
+                  <div role="group" aria-label="Home proxy mode" className="flex items-center gap-2.5">
+                    {(['browser', 'headless', 'html'] as const).map((m) => {
+                      const active = mode === m;
+                      const label = m === 'browser' ? 'VBroser' : m === 'headless' ? 'Headless' : 'HTML';
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onModeChange(m)}
+                          className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 ${
+                            active
+                              ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
+                              : 'text-white/62 hover:text-white/95'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {mode === 'headless' && onHeadlessEngineChange && (
+                    <>
+                      <span aria-hidden="true" className="text-white/38 [text-shadow:0_1px_4px_rgba(0,0,0,0.9)] select-none">
+                        /
+                      </span>
+                      <div role="group" aria-label="Home headless engine" className="flex items-center gap-2.5">
+                        {engineList.map((eng) => {
+                          const active = eng.id === headlessEngine;
+                          return (
+                            <button
+                              key={eng.id}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={!eng.available}
+                              title={
+                                !eng.available && eng.unavailableReason
+                                  ? eng.unavailableReason
+                                  : eng.running
+                                    ? `${eng.label} (Running)`
+                                    : eng.label
+                              }
+                              onClick={() => onHeadlessEngineChange(eng.id)}
+                              className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                                active
+                                  ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
+                                  : 'text-white/62 hover:text-white/95'
+                              }`}
+                            >
+                              {eng.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+
+                  {mode === 'headless' && onSwitchRenderMode && (
+                    <>
+                      <span aria-hidden="true" className="text-white/38 [text-shadow:0_1px_4px_rgba(0,0,0,0.9)] select-none">
+                        /
+                      </span>
+                      <div role="group" aria-label="Home headless display" className="flex items-center gap-2.5">
+                        {(['dom', 'screenshot'] as const).map((rm) => {
+                          const active = headlessRenderMode === rm;
+                          const disabled = rm === 'screenshot' && screenshotUnsupported;
+                          const label = rm === 'dom' ? 'DOM' : 'Screenshot';
+                          return (
+                            <button
+                              key={rm}
+                              type="button"
+                              aria-pressed={active}
+                              disabled={disabled}
+                              title={
+                                disabled
+                                  ? `Screenshot is unavailable on ${getHeadlessEngineLabel(headlessEngine)}`
+                                  : rm === 'dom'
+                                    ? 'DOM Rendering'
+                                    : 'Screenshot'
+                              }
+                              onClick={() => onSwitchRenderMode(rm)}
+                              className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                                active
+                                  ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
+                                  : 'text-white/62 hover:text-white/95'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
             {statusMessage && (
-              <p className="mt-4 pl-0.5 text-xs tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
+              <p className="mt-3.5 pl-0.5 text-xs tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
                 {statusMessage}
               </p>
             )}
@@ -211,19 +391,18 @@ export function ProxyViewport({
             </a>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setInfoOpen(true)}
-            className="absolute right-6 bottom-5 cursor-pointer px-1 py-0.5 text-[12px] tracking-[0.04em] text-white/70 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 sm:right-9 sm:bottom-7"
-          >
-            info
-          </button>
-
-          <HomeInfoDialog
-            open={infoOpen}
-            initialMode={mode}
-            onClose={() => setInfoOpen(false)}
-          />
+          {onRotateKey && (
+            <button
+              type="button"
+              onClick={onRotateKey}
+              disabled={isRotatingKey}
+              aria-label="Rotate encryption keys"
+              title="Rotate encryption keys (VBroser & HTML)"
+              className="absolute right-6 bottom-5 cursor-pointer bg-transparent p-0 text-[11px] font-medium tracking-[0.01em] text-white/65 [text-shadow:0_1px_8px_rgba(0,0,0,0.92)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-wait disabled:opacity-45 sm:right-9 sm:bottom-6"
+            >
+              {isRotatingKey ? 'Rotating...' : 'Rotate key'}
+            </button>
+          )}
         </div>
       ) : null}
 
@@ -236,14 +415,12 @@ export function ProxyViewport({
           const tabSessionId = headlessTabSessions[tab.id] ?? headlessSessionId;
           if (!tabSessionId || !htabId) return null;
           const tabEngine = headlessTabEngines[tab.id];
-          const label =
-            tabEngine === 'obscura'
-              ? 'Obscura'
-              : tabEngine === 'chromium'
-                ? 'Chromium'
-                : headlessEngineLabel;
+          const label = tabEngine ? getHeadlessEngineLabel(tabEngine) : headlessEngineLabel;
+          const canScreenshot = tabEngine
+            ? isScreenshotSupported(headlessStatus, tabEngine)
+            : headlessEngineLabel !== 'Lightpanda';
 
-          if (headlessRenderMode === 'dom') {
+          if (headlessRenderMode === 'dom' || !canScreenshot) {
             return (
               <HeadlessDomViewport
                 key={`hl-dom-${tab.id}-${htabId}`}
@@ -253,11 +430,12 @@ export function ProxyViewport({
                 isActive={isActive}
                 isLoading={tab.isLoading}
                 blockHeavyMedia={headlessBlockMedia}
+                canSwitchToScreenshot={canScreenshot}
                 onStateUpdate={(snap, cookieCount, nextBlock) =>
                   onHeadlessStateUpdate?.(tab.id, snap, cookieCount, nextBlock)
                 }
                 onToggleBlockMedia={(enabled) => onToggleHeadlessBlockMedia?.(enabled)}
-                onSwitchRenderMode={onSwitchRenderMode}
+                onSwitchRenderMode={canScreenshot ? onSwitchRenderMode : undefined}
                 onNavStart={() => onHeadlessNavStart?.(tab.id)}
                 onError={(msg) => onHeadlessError?.(tab.id, msg)}
               />

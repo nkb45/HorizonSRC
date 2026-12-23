@@ -4,15 +4,15 @@
 HorizonSRC runs three independent modes inside a single Node.js + Express + WebSocket service:
 - **HTML**: Stateless static rewriting proxy (lightweight)
 - **VBrowser**: Proxy-based JS/Fetch/XHR/SSE/WebSocket relay (lightweight)
-- **Headless Browser**: Playwright + Chromium real JS execution via CDP screencast over WebSocket
+- **Headless Browser**: Playwright real JS execution via CDP (`chromium`, `obscura`, or DOM-only `lightpanda`)
 
 ## Deploy Steps
 1. Push this repository (including `Dockerfile` and `render.yaml`) to GitHub.
 2. In Render Dashboard, choose **New -> Blueprint** and select the repository (or **New -> Web Service -> Docker** using `./Dockerfile`).
 3. Confirm the health check path is `/api/health`.
 4. Choose a plan:
-   - **Free (512 MB RAM / 0.1 vCPU)**: Suitable for testing **HTML** and **VBrowser**. Instances sleep after 15 minutes of inactivity (10–30 s cold start), WebSockets disconnect on sleep, and Chromium will frequently OOM under 512 MB. Set `HEADLESS_ENABLED=false` on Free if you want predictable memory usage.
-   - **Recommended for Headless (2 GB–4 GB RAM)**: Use a paid plan (e.g. Standard / Pro) so Chromium, tabs, and Node fit comfortably. Adjust `HEADLESS_MEMORY_LIMIT_MB` to ~70–80% of container RAM.
+   - **Free (512 MB RAM / 0.1 vCPU)**: Suitable for **HTML**, **VBrowser**, and lightweight DOM-only experiments with **Lightpanda** (`HEADLESS_DEFAULT_ENGINE=lightpanda`). Instances sleep after 15 minutes of inactivity (10–30 s cold start), WebSockets disconnect on sleep, and full **Chromium** will frequently OOM under 512 MB. Set `HEADLESS_ENABLED=false` on Free if you want predictable memory usage without headless processes.
+   - **Recommended for Chromium / Obscura (2 GB–4 GB RAM)**: Use a paid plan (e.g. Standard / Pro) so Chromium, tabs, and Node fit comfortably. Adjust `HEADLESS_MEMORY_LIMIT_MB` to ~70–80% of container RAM.
 5. Set environment variables as needed and deploy.
 
 ## Key Environment Variables
@@ -21,10 +21,13 @@ HorizonSRC runs three independent modes inside a single Node.js + Express + WebS
 | `PORT` | `10000` (Render) | HTTP/WebSocket listen port |
 | `NODE_ENV` | `production` | Serves built Vite `dist/` assets |
 | `REQUIRE_HTTPS` | `true` | Enforce HTTPS in production |
-| `HEADLESS_ENABLED` | `true` | Enable/disable Headless browser mode (`chromium` / `obscura`) |
-| `HEADLESS_DEFAULT_ENGINE` | `chromium` | Default engine (`chromium` or `obscura`); strictly 1 engine runs at a time |
+| `HEADLESS_ENABLED` | `true` | Enable/disable Headless browser mode (`chromium` / `obscura` / `lightpanda`) |
+| `HEADLESS_DEFAULT_ENGINE` | `chromium` | Default engine (`chromium`, `obscura`, or `lightpanda`); UI runs strictly 1 engine at a time (`lightpanda` uses DOM mode only) |
 | `OBSCURA_STEALTH` | `true` | Enable anti-fingerprinting & tracker blocking for Obscura |
 | `OBSCURA_BINARY_PATH` | (auto) | Optional custom Obscura binary path |
+| `LIGHTPANDA_BINARY_PATH` | (auto / `/usr/local/bin/lightpanda` in Docker) | Optional explicit path to the Lightpanda binary |
+| `LIGHTPANDA_CDP_PORT` | `0` | Lightpanda CDP TCP port (`0` allocates a free ephemeral loopback port automatically) |
+| `LIGHTPANDA_CDP_MAX_CONNECTIONS` | (unset) | Optional max CDP connections passed via `--cdp-max-connections` |
 | `HEADLESS_NO_SANDBOX` | `false` | Keep sandbox ON for Chromium; set `true` only if host blocks user namespaces |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` | (auto) | Optional custom Chromium binary path |
 | `HEADLESS_MAX_SESSIONS` | `1` | Concurrent isolated BrowserContexts |
@@ -38,4 +41,5 @@ HorizonSRC runs three independent modes inside a single Node.js + Express + WebS
 
 
 ## Verification Status Note
-The Dockerfile, `render.yaml`, `/api/health`, REST/WS endpoints, and Playwright Chromium integration were implemented and tested **locally in this container** — **they have NOT been live-deployed or verified on Render infrastructure yet**.
+The Dockerfile, `render.yaml`, `/api/health`, REST/WS endpoints, and Playwright Chromium integration were implemented and tested **locally in this container** — **they have NOT been live-deployed or verified on Render infrastructure yet**. Lightpanda process launch/CDP behavior was wired per official Lightpanda CDP docs (`1.0.10`), while live Lightpanda binary execution remains unverified in this container where the binary is not installed.
+

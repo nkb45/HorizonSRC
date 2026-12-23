@@ -26,10 +26,13 @@ export interface AppConfig {
   allowedPorts: Set<number>;
   proxySecretKey: string | undefined;
   headlessEnabled: boolean;
-  headlessDefaultEngine: 'chromium' | 'obscura';
+  headlessDefaultEngine: 'chromium' | 'obscura' | 'lightpanda';
   headlessExecutablePath: string | undefined;
   obscuraExecutablePath: string | undefined;
   obscuraStealth: boolean;
+  lightpandaExecutablePath: string | undefined;
+  lightpandaCdpPort: number;
+  lightpandaCdpMaxConnections: number | undefined;
   headlessNoSandbox: boolean;
   headlessMaxSessions: number;
   headlessMaxTabsPerSession: number;
@@ -65,8 +68,25 @@ function parseAllowedPorts(raw: string | undefined): Set<number> {
   return ports.length > 0 ? new Set(ports) : new Set([80, 443]);
 }
 
-function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'obscura' {
-  return (raw || '').trim().toLowerCase() === 'obscura' ? 'obscura' : 'chromium';
+function parsePortOrZero(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) return fallback;
+  return parsed;
+}
+
+function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return parsed;
+}
+
+function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'obscura' | 'lightpanda' {
+  const normalized = (raw || '').trim().toLowerCase();
+  if (normalized === 'obscura') return 'obscura';
+  if (normalized === 'lightpanda') return 'lightpanda';
+  return 'chromium';
 }
 
 export function loadConfig(): AppConfig {
@@ -101,6 +121,9 @@ export function loadConfig(): AppConfig {
     headlessExecutablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim() || undefined,
     obscuraExecutablePath: process.env.OBSCURA_BINARY_PATH?.trim() || undefined,
     obscuraStealth: parseBoolean(process.env.OBSCURA_STEALTH, true),
+    lightpandaExecutablePath: process.env.LIGHTPANDA_BINARY_PATH?.trim() || undefined,
+    lightpandaCdpPort: parsePortOrZero(process.env.LIGHTPANDA_CDP_PORT, 0),
+    lightpandaCdpMaxConnections: parseOptionalPositiveInt(process.env.LIGHTPANDA_CDP_MAX_CONNECTIONS),
     headlessNoSandbox: parseBoolean(process.env.HEADLESS_NO_SANDBOX, false),
     headlessMaxSessions: parsePositiveInt(process.env.HEADLESS_MAX_SESSIONS, 3),
     headlessMaxTabsPerSession: parsePositiveInt(process.env.HEADLESS_MAX_TABS_PER_SESSION, 4),
