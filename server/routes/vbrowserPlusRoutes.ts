@@ -83,7 +83,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
       res.status(503).json({
         ok: false,
         code: 'VBROWSER_PLUS_UNAVAILABLE',
-        error: resolved.reason || 'VBrowser+ is not configured on a separate proxy origin.',
+        error: resolved.reason || 'HrzScram is not configured on a separate proxy origin.',
       });
       return;
     }
@@ -95,7 +95,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
       res.status(429).json({
         ok: false,
         code: 'RATE_LIMITED',
-        error: 'Too many VBrowser+ session token requests. Please retry shortly.',
+        error: 'Too many HrzScram session token requests. Please retry shortly.',
       });
       return;
     }

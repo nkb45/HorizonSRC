@@ -88,7 +88,7 @@ export default function App() {
       setVCookieCount(created.cookieCount);
       return created.sessionId;
     } catch (err) {
-      setVError(err instanceof Error ? err.message : 'VBrowser session initialization failed.');
+      setVError(err instanceof Error ? err.message : 'HrzEngine session initialization failed.');
       return null;
     } finally {
       setVInitializing(false);
@@ -153,7 +153,7 @@ export default function App() {
         );
         return nextSession;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'VBrowser+ session unavailable.';
+        const msg = err instanceof Error ? err.message : 'HrzScram session unavailable.';
         vpLastErrorRef.current = msg;
         setVpError(msg);
         return null;
@@ -536,7 +536,7 @@ export default function App() {
         if (!sessionInfo) {
           browser.applyExternalTabError(
             tabId,
-            vpLastErrorRef.current || 'VBrowser+ session unavailable.'
+            vpLastErrorRef.current || 'HrzScram session unavailable.'
           );
           return;
         }
@@ -563,7 +563,7 @@ export default function App() {
       if (!sid) {
         sid = await initVBrowserSession();
         if (!sid) {
-          browser.applyExternalTabError(tabId, 'VBrowser session unavailable.');
+          browser.applyExternalTabError(tabId, 'HrzEngine session unavailable.');
           return;
         }
       }
@@ -1199,7 +1199,7 @@ export default function App() {
       : mode === 'browser' && vInitializing
         ? 'Connecting...'
       : mode === 'browser_plus' && vpInitializing
-        ? 'Initializing VBrowser+ runtime...'
+        ? 'Initializing HrzScram runtime...'
       : mode === 'headless' && hInitializing
         ? `Launching ${getHeadlessEngineLabel(hEngine)}...`
         : null;
@@ -1330,6 +1330,7 @@ export default function App() {
           tabs={browser.tabs}
           activeTabId={activeTab.id}
           mode={mode}
+          headlessRenderMode={hRenderMode}
           isHome={isHome}
           onSelectTab={handleSelectTab}
           onCreateTab={() => browser.createNewTab()}

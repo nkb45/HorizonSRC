@@ -265,15 +265,6 @@ function postToParent(payload) {
 }
 
 function getCookieCount() {
-  if (!controller || !controller.cookieJar) return 0;
-  try {
-    const dumped = controller.cookieJar.dump();
-    const parsed = dumped ? JSON.parse(dumped) : {};
-    if (Array.isArray(parsed)) return parsed.length;
-    if (parsed && typeof parsed === 'object') return Object.keys(parsed).length;
-  } catch {
-    // ignore parse errors
-  }
   return 0;
 }
 
@@ -370,6 +361,26 @@ async function ensureInitialized(wispUrl, expiresAt) {
     });
     await controller.wait();
 
+    // Disable cookies in HrzScram for security: clear any persisted jar and make future writes no-ops.
+    if (controller.cookieJar) {
+      try {
+        if (typeof controller.cookieJar.clear === 'function') {
+          controller.cookieJar.clear();
+        }
+        if (typeof controller.persistCookies === 'function') {
+          await controller.persistCookies();
+        }
+        controller.cookieJar.setCookies = function () {};
+        controller.cookieJar.setCookie = function () {};
+        controller.cookieJar.getCookieHeader = function () { return ''; };
+        controller.cookieJar.getCookies = function () { return ''; };
+        controller.cookieJar.dump = function () { return '{}'; };
+        controller.persistCookies = async function () {};
+      } catch {
+        // Ignore if cookieJar properties are non-writable.
+      }
+    }
+
     scheduleTokenRefresh(expiresAt);
     postToParent({
       type: 'VBP_READY',
@@ -430,7 +441,7 @@ function ensureFrameForTab(tabId) {
   const existing = framesByTab.get(tabId);
   if (existing) return existing;
   if (!controller || !stageEl) {
-    throw new Error('VBrowser+ controller is not initialized.');
+    throw new Error('HrzScram controller is not initialized.');
   }
 
   const iframe = document.createElement('iframe');
@@ -716,7 +727,7 @@ window.addEventListener('message', async (event) => {
     postToParent({
       type: 'VBP_ERROR',
       tabId: typeof msg.tabId === 'string' ? msg.tabId : undefined,
-      message: err instanceof Error ? err.message : 'VBrowser+ execution failed.',
+      message: err instanceof Error ? err.message : 'HrzScram execution failed.',
     });
   }
 });
@@ -817,7 +828,7 @@ export function createScramjetRuntimeRouter(
         res
           .status(403)
           .type('text/plain')
-          .send('Unauthorized parent origin for VBrowser+ proxy frame.');
+          .send('Unauthorized parent origin for HrzScram proxy frame.');
         return;
       }
       const verified = tokenManager.verifyFrameToken(encryptedCtx);
@@ -828,7 +839,7 @@ export function createScramjetRuntimeRouter(
         res
           .status(403)
           .type('text/plain')
-          .send('Unauthorized parent origin for VBrowser+ proxy frame.');
+          .send('Unauthorized parent origin for HrzScram proxy frame.');
         return;
       }
       requestedMainOrigin = verified.payload.origin;
@@ -847,7 +858,7 @@ export function createScramjetRuntimeRouter(
       res
         .status(403)
         .type('text/plain')
-        .send('Unauthorized parent origin for VBrowser+ proxy frame.');
+        .send('Unauthorized parent origin for HrzScram proxy frame.');
       return;
     }
 
@@ -872,7 +883,7 @@ export function createScramjetRuntimeRouter(
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>VBrowser+ Runtime</title>
+    <title>HrzScram Runtime</title>
     <link rel="stylesheet" href="/vbrowser-plus/host.css" />
   </head>
   <body>
@@ -901,7 +912,7 @@ export function createScramjetProxyApp(
 
   if (!appConfig.vbrowserPlusEnabled) {
     app.use((_req, res) => {
-      res.status(403).type('text/plain').send('VBrowser+ is disabled');
+      res.status(403).type('text/plain').send('HrzScram is disabled');
     });
     return app;
   }

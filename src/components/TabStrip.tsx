@@ -1,4 +1,5 @@
 import { Loader2, Plus, X } from 'lucide-react';
+import type { HeadlessRenderMode } from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
 
 export type AppMode = ProxyMode;
@@ -7,16 +8,36 @@ interface TabStripProps {
   tabs: BrowserTab[];
   activeTabId: string;
   mode: ProxyMode;
+  headlessRenderMode?: HeadlessRenderMode;
   isHome?: boolean;
   onSelectTab: (id: string) => void;
   onCreateTab: () => void;
   onCloseTab: (id: string) => void;
 }
 
+function getTabModeIndicator(
+  proxyMode: ProxyMode,
+  headlessRenderMode: HeadlessRenderMode
+): { dotClass: string; label: string } {
+  if (proxyMode === 'browser') {
+    return { dotClass: 'bg-blue-400', label: 'HrzEngine' };
+  }
+  if (proxyMode === 'browser_plus') {
+    return { dotClass: 'bg-purple-400', label: 'HrzScram' };
+  }
+  if (proxyMode === 'headless') {
+    return headlessRenderMode === 'screenshot'
+      ? { dotClass: 'bg-yellow-400', label: 'Headless (Screenshot)' }
+      : { dotClass: 'bg-green-400', label: 'Headless (DOM)' };
+  }
+  return { dotClass: 'bg-white', label: 'HTML' };
+}
+
 export function TabStrip({
   tabs,
   activeTabId,
   mode,
+  headlessRenderMode = 'dom',
   isHome = false,
   onSelectTab,
   onCreateTab,
@@ -35,10 +56,12 @@ export function TabStrip({
       <div className="flex h-full min-w-0 flex-1 items-end gap-1 overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
+          const tabMode = tab.proxyMode ?? mode;
+          const indicator = getTabModeIndicator(tabMode, headlessRenderMode);
           return (
             <div
               key={tab.id}
-              className={`group relative flex max-w-[200px] min-w-[84px] shrink-0 items-center px-2 text-[11px] transition-colors ${
+              className={`group relative flex w-[220px] shrink-0 items-center px-2 text-[11px] transition-colors ${
                 isActive
                   ? isHome
                     ? 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.12] bg-neutral-950/32 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
@@ -46,6 +69,11 @@ export function TabStrip({
                   : 'mb-[2px] h-5.5 rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
+              <span
+                className={`mr-1.5 h-2 w-2 shrink-0 rounded-full ${indicator.dotClass}`}
+                title={indicator.label}
+                aria-hidden="true"
+              />
               {tab.isLoading && (
                 <Loader2
                   aria-hidden="true"

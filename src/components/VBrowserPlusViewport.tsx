@@ -134,7 +134,7 @@ export function VBrowserPlusViewport({
       if (!hostBootedRef.current) {
         onErrorRef.current(
           undefined,
-          `VBrowser+ proxy origin (${proxyOrigin}) did not respond. Verify SCRAMJET_PROXY_ORIGIN or open locally on http://localhost:3000.`
+          `HrzScram proxy origin (${proxyOrigin}) did not respond. Verify SCRAMJET_PROXY_ORIGIN or open locally on http://localhost:3000.`
         );
       }
     }, 12_000);
@@ -208,7 +208,7 @@ export function VBrowserPlusViewport({
       if (data.type === 'VBP_ERROR') {
         const tabId = typeof data.tabId === 'string' ? data.tabId : undefined;
         const message =
-          typeof data.message === 'string' ? data.message : 'VBrowser+ request failed.';
+          typeof data.message === 'string' ? data.message : 'HrzScram request failed.';
         onErrorRef.current(tabId, message);
       }
     };
@@ -233,7 +233,7 @@ export function VBrowserPlusViewport({
     <iframe
       ref={iframeRef}
       src={frameSrc}
-      title="VBrowser+ Isolated Proxy Viewport"
+      title="HrzScram Isolated Proxy Viewport"
       referrerPolicy="no-referrer"
       className={`h-full w-full flex-1 border-0 bg-neutral-950 ${isVisible ? 'block' : 'hidden'}`}
     />

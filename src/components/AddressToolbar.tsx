@@ -105,9 +105,9 @@ export function AddressToolbar({
     mode === 'headless'
       ? `Headless ${engineLabel} isolated session`
       : mode === 'browser_plus'
-        ? 'VBrowser+ Scramjet separate-origin session'
+        ? 'HrzScram Scramjet separate-origin session'
         : mode === 'browser'
-          ? 'VBrowser isolated encrypted session'
+          ? 'HrzEngine isolated encrypted session'
           : session.status === 'ready'
             ? 'HTML encrypted session — click to rotate key'
             : session.status === 'error'

@@ -169,38 +169,13 @@ function buildRuntimeShimScript(cfg: {
     ensureStorage('localStorage');
     ensureStorage('sessionStorage');
     try {
-      void document.cookie;
-    } catch (_e) {
-      try {
-        var memCookies = Object.create(null);
-        Object.defineProperty(document, 'cookie', {
-          configurable: true,
-          enumerable: true,
-          get: function() {
-            var pairs = [];
-            var keys = Object.keys(memCookies);
-            for (var i = 0; i < keys.length; i++) {
-              pairs.push(keys[i] + '=' + memCookies[keys[i]]);
-            }
-            return pairs.join('; ');
-          },
-          set: function(val) {
-            var str = String(val || '');
-            var first = str.split(';')[0];
-            var eq = first.indexOf('=');
-            if (eq === -1) return;
-            var k = first.slice(0, eq).trim();
-            var v = first.slice(eq + 1).trim();
-            if (!k) return;
-            if (/;\\s*max-age\\s*=\\s*-?\\d+/i.test(str) && Number((str.match(/;\\s*max-age\\s*=\\s*(-?\\d+)/i) || [])[1]) <= 0) {
-              delete memCookies[k];
-            } else {
-              memCookies[k] = v;
-            }
-          }
-        });
-      } catch (_e2) {}
-    }
+      Object.defineProperty(document, 'cookie', {
+        configurable: true,
+        enumerable: true,
+        get: function() { return ''; },
+        set: function() {}
+      });
+    } catch (_e2) {}
 
     // Safely handle sandboxed opaque-origin throws on caches, navigator.serviceWorker, and MessageEvent.origin
     try {

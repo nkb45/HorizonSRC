@@ -77,7 +77,7 @@ export function resolveScramjetProxyOrigin(
       available: false,
       proxyOrigin: null,
       sameOrigin: false,
-      reason: 'VBrowser+ is disabled by server configuration (VBROWSER_PLUS_ENABLED=false).',
+      reason: 'HrzScram is disabled by server configuration (VBROWSER_PLUS_ENABLED=false).',
     };
   }
 
@@ -146,7 +146,7 @@ export function resolveScramjetProxyOrigin(
         proxyOrigin: null,
         sameOrigin: false,
         reason:
-          'VBrowser+ requires a separate origin (SCRAMJET_PROXY_ORIGIN). Single-hostname HTTPS preview/reverse-proxy URLs cannot expose port ' +
+          'HrzScram requires a separate origin (SCRAMJET_PROXY_ORIGIN). Single-hostname HTTPS preview/reverse-proxy URLs cannot expose port ' +
           `${appConfig.scramjetProxyPort} directly; set SCRAMJET_PROXY_ORIGIN or open locally via http://localhost:${appConfig.port}.`,
       };
     }
@@ -166,7 +166,7 @@ export function resolveScramjetProxyOrigin(
     proxyOrigin: null,
     sameOrigin: false,
     reason:
-      'SCRAMJET_PROXY_ORIGIN is not configured. VBrowser+ requires a separate origin for the Scramjet proxy.',
+      'SCRAMJET_PROXY_ORIGIN is not configured. HrzScram requires a separate origin for the Scramjet proxy.',
   };
 }
 

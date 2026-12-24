@@ -502,23 +502,14 @@ export function createHeadlessRouter(): Router {
         return;
       }
 
-      // Forward cookies from the headless browser context only server-side (never exposed to client)
+      // Cookies are intentionally disabled for security (never forwarded).
       const headers: Record<string, string> = {
         Accept: getAcceptHeaderForResource(entry.resourceType),
         'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
         'User-Agent':
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       };
-      let hadCookies = false;
-      try {
-        const cookies = await session.context.cookies(entry.url);
-        if (cookies.length > 0) {
-          headers.Cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-          hadCookies = true;
-        }
-      } catch {
-        // Ignore cookie lookup failures for closed contexts
-      }
+      const hadCookies = false;
 
       if (abortController.signal.aborted) return;
 

@@ -961,16 +961,9 @@ class HeadlessBrowserManager {
   }
 
   private async emitTabState(session: HeadlessSession, tab: HeadlessTabHandle): Promise<void> {
-    let cookieCount = 0;
-    try {
-      const cookies = await session.context.cookies();
-      cookieCount = cookies.length;
-    } catch {
-      cookieCount = 0;
-    }
     const snap = this.snapshotTab(tab);
     for (const consumer of tab.screencastConsumers) {
-      consumer.onState(snap, cookieCount, session.blockHeavyMedia);
+      consumer.onState(snap, 0, session.blockHeavyMedia);
     }
   }
 
@@ -1081,7 +1074,22 @@ class HeadlessBrowserManager {
         screencastUnsupportedLogged: false,
       };
 
-      // Enforce SSRF/DNS validation on EVERY request made by Chromium in this context
+      await context.addInitScript(() => {
+        try {
+          Object.defineProperty(document, 'cookie', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return '';
+            },
+            set() {},
+          });
+        } catch {
+          // Ignore environments where document.cookie is non-configurable.
+        }
+      });
+
+      // Enforce SSRF/DNS validation and strip Cookie headers on EVERY request made in this context
       await context.route('**/*', async (route: Route) => {
         const req = route.request();
         const rawUrl = req.url();
@@ -1103,6 +1111,14 @@ class HeadlessBrowserManager {
           const firstTab = session.tabs.values().next().value;
           if (firstTab) this.emitDiagnostic(session, firstTab, entry);
           await route.abort('blockedbyclient').catch(() => {});
+          return;
+        }
+
+        const rawHeaders = req.headers();
+        if (rawHeaders.cookie !== undefined) {
+          const sanitizedHeaders = { ...rawHeaders };
+          delete sanitizedHeaders.cookie;
+          await route.continue({ headers: sanitizedHeaders }).catch(() => {});
           return;
         }
 
@@ -1161,12 +1177,11 @@ class HeadlessBrowserManager {
 
   async getSessionInfo(sessionId: string): Promise<HeadlessSessionInfo> {
     const session = this.requireSession(sessionId);
-    const cookies = await session.context.cookies().catch(() => []);
     return {
       sessionId: session.sessionId,
       engine: session.engine,
       expiresAt: session.expiresAt,
-      cookieCount: cookies.length,
+      cookieCount: 0,
       blockHeavyMedia: session.blockHeavyMedia,
       tabs: Array.from(session.tabs.values()).map((t) => this.snapshotTab(t)),
       diagnostics: session.diagnostics.slice(-30),

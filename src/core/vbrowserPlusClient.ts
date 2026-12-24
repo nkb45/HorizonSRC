@@ -63,7 +63,7 @@ export async function createVBrowserPlusSession(): Promise<VBrowserPlusSession> 
     !data.wispUrl ||
     !data.proxyOrigin
   ) {
-    throw new Error(data?.error || `VBrowser+ session failed (${res.status}).`);
+    throw new Error(data?.error || `HrzScram session failed (${res.status}).`);
   }
 
   return {

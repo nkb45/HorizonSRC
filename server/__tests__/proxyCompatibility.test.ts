@@ -473,10 +473,11 @@ test('Local HTTP upstream verifies SameSite cookies, SSE ordering, Range headers
   });
 
   try {
-    // SameSite cookie parsing
+    // Cookies are intentionally disabled for security
     const jar = new SessionCookieJar();
     jar.setFromHeaders('prefs=1; Path=/; SameSite=Lax; HttpOnly', new URL('https://example.com/'));
-    assert.equal(jar.getCookieHeader(new URL('https://example.com/app')), 'prefs=1');
+    assert.equal(jar.getCookieHeader(new URL('https://example.com/app')), null);
+    assert.equal(jar.count(), 0);
 
     // Verify local SSE stream framing & Last-Event-ID
     const sseRes = await fetch(`${upstream.origin}/sse`, {

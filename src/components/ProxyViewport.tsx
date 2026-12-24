@@ -291,9 +291,9 @@ export function ProxyViewport({
                       const active = mode === m;
                       const label =
                         m === 'browser'
-                          ? 'VBrowser'
+                          ? 'HrzEngine'
                           : m === 'browser_plus'
-                            ? 'VBrowser+'
+                            ? 'HrzScram'
                             : m === 'headless'
                               ? 'Headless'
                               : 'HTML';
@@ -443,7 +443,7 @@ export function ProxyViewport({
               onClick={onRotateKey}
               disabled={isRotatingKey}
               aria-label="Rotate encryption keys"
-              title="Rotate encryption keys (VBrowser & HTML)"
+              title="Rotate encryption keys (HrzEngine & HTML)"
               className="absolute right-6 bottom-5 cursor-pointer bg-transparent p-0 text-[11px] font-medium tracking-[0.01em] text-white/65 [text-shadow:0_1px_8px_rgba(0,0,0,0.92)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-wait disabled:opacity-45 sm:right-9 sm:bottom-6"
             >
               {isRotatingKey ? 'Rotating...' : 'Rotate key'}
