@@ -45,7 +45,7 @@ export function TabStrip({
 }: TabStripProps) {
   return (
     <div
-      className={`flex h-7 shrink-0 items-end gap-1 border-b px-1.5 transition-colors duration-300 ${
+      className={`flex h-[25px] shrink-0 items-end gap-1 border-b px-1.5 transition-colors duration-300 ${
         isHome
           ? 'border-white/[0.06] bg-neutral-950/18 backdrop-blur-md backdrop-saturate-125'
           : 'border-white/[0.12] bg-neutral-950/42 backdrop-blur-2xl backdrop-saturate-150'
@@ -61,23 +61,23 @@ export function TabStrip({
           return (
             <div
               key={tab.id}
-              className={`group relative flex w-[220px] shrink-0 items-center px-2 text-[11px] transition-colors ${
+              className={`group relative flex w-[198px] shrink-0 items-center px-1.5 text-[10px] transition-colors ${
                 isActive
                   ? isHome
-                    ? 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.12] bg-neutral-950/32 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-                    : 'h-[25px] rounded-t-[2px] border border-b-0 border-white/[0.16] bg-neutral-950/58 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-                  : 'mb-[2px] h-5.5 rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
+                    ? 'h-[22px] rounded-t-[2px] border border-b-0 border-white/[0.12] bg-neutral-950/32 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                    : 'h-[22px] rounded-t-[2px] border border-b-0 border-white/[0.16] bg-neutral-950/58 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                  : 'mb-[1.5px] h-[19px] rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
               <span
-                className={`mr-1.5 h-2 w-2 shrink-0 rounded-full ${indicator.dotClass}`}
+                className={`mr-1.5 h-[7px] w-[7px] shrink-0 rounded-full ${indicator.dotClass}`}
                 title={indicator.label}
                 aria-hidden="true"
               />
               {tab.isLoading && (
                 <Loader2
                   aria-hidden="true"
-                  className="mr-1.5 h-2.5 w-2.5 shrink-0 animate-spin text-white/70"
+                  className="mr-1.5 h-[9px] w-[9px] shrink-0 animate-spin text-white/70"
                 />
               )}
               <button
@@ -94,11 +94,11 @@ export function TabStrip({
                 type="button"
                 onClick={() => onCloseTab(tab.id)}
                 aria-label={`Close tab ${tab.title}`}
-                className={`ml-1 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/45 hover:bg-white/15 hover:text-white focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                className={`ml-1 flex h-3 w-3 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/45 hover:bg-white/15 hover:text-white focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                   isActive ? 'opacity-90' : 'opacity-55 group-hover:opacity-100'
                 }`}
               >
-                <X className="h-2.5 w-2.5" />
+                <X className="h-[9px] w-[9px]" />
               </button>
             </div>
           );
@@ -109,9 +109,9 @@ export function TabStrip({
           onClick={onCreateTab}
           aria-label="New tab"
           title="New tab (Ctrl+T)"
-          className="mb-[2px] ml-0.5 flex h-5.5 w-5.5 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/60 hover:bg-white/[0.10] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+          className="mb-[1.5px] ml-0.5 flex h-[19px] w-[19px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/60 hover:bg-white/[0.10] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
         >
-          <Plus className="h-3 w-3" />
+          <Plus className="h-[11px] w-[11px]" />
         </button>
       </div>
     </div>

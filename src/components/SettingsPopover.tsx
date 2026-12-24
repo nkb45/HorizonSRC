@@ -197,13 +197,13 @@ export function SettingsPopover({
         aria-haspopup="menu"
         aria-label="Settings"
         title="Settings"
-        className={`relative flex h-6.5 w-6 sm:w-7 cursor-pointer items-center justify-center rounded-[2px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+        className={`relative flex h-[23px] w-[22px] sm:w-[25px] cursor-pointer items-center justify-center rounded-[2px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
           open
             ? 'bg-white/[0.16] text-white'
             : 'text-white/70 hover:bg-white/[0.10] hover:text-white'
         }`}
       >
-        <Settings className="h-3.5 w-3.5" />
+        <Settings className="h-3 w-3" />
       </button>
 
       {rendered &&
@@ -212,7 +212,7 @@ export function SettingsPopover({
             ref={menuRef}
             role="menu"
             aria-label="Settings"
-            className={`fixed top-[68px] right-2 z-50 max-h-[calc(100vh-80px)] w-72 overflow-y-auto rounded-[4px] border border-white/[0.16] bg-neutral-950/88 p-3 shadow-[0_14px_42px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.16)] backdrop-blur-2xl backdrop-saturate-150 ${
+            className={`fixed top-[60px] right-2 z-50 max-h-[calc(100vh-72px)] w-64 overflow-y-auto rounded-[4px] border border-white/[0.16] bg-neutral-950/88 p-2.5 shadow-[0_14px_42px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.16)] backdrop-blur-2xl backdrop-saturate-150 ${
               closing ? 'settings-panel-exit pointer-events-none' : 'settings-panel-enter'
             }`}
           >

@@ -19,6 +19,7 @@ import {
 import type { VBrowserPlusConfig, VBrowserPlusSession } from '../core/vbrowserPlusClient';
 import { HeadlessDomViewport } from './HeadlessDomViewport';
 import { HeadlessViewport } from './HeadlessViewport';
+import { HomeHelpDialog } from './HomeHelpDialog';
 import { type VBrowserPlusHandle, VBrowserPlusViewport } from './VBrowserPlusViewport';
 
 interface ProxyViewportProps {
@@ -122,6 +123,7 @@ export function ProxyViewport({
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
   const [isHomeFocused, setIsHomeFocused] = useState(false);
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
   const [typewriter, setTypewriter] = useState(() => createInitialTypewriterState(0));
 
   const isHomeScreenVisible = !activeTab.proxySrc;
@@ -208,10 +210,10 @@ export function ProxyViewport({
 
       {!activeTab.proxySrc ? (
         <div className="flex flex-1 flex-col items-start justify-center px-6 pb-20 sm:px-14 md:px-20">
-          <div className="flex w-full max-w-[520px] flex-col items-start">
+          <div className="flex w-full max-w-[468px] flex-col items-start">
             <h1 className="sr-only">Horizon Client</h1>
             <div
-              className="relative aspect-[1160/147] w-[240px] overflow-hidden drop-shadow-[0_4px_22px_rgba(0,0,0,0.58)] sm:w-[310px]"
+              className="relative aspect-[1160/147] w-[216px] overflow-hidden drop-shadow-[0_4px_22px_rgba(0,0,0,0.58)] sm:w-[279px]"
               aria-hidden="true"
             >
               <img
@@ -223,7 +225,7 @@ export function ProxyViewport({
 
             <form
               onSubmit={handleHomeSubmit}
-              className={`mt-6 flex h-12.5 w-full items-center rounded-xl border border-white/24 bg-neutral-950/38 px-3.5 shadow-[0_14px_44px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl backdrop-saturate-150 transition-all ${homeFocusClass}`}
+              className={`mt-5 flex h-[45px] w-full items-center rounded-xl border border-white/24 bg-neutral-950/38 px-3 shadow-[0_14px_44px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.22)] backdrop-blur-xl backdrop-saturate-150 transition-all ${homeFocusClass}`}
             >
               <label htmlFor="horizon-home-url-input" className="sr-only">
                 Search or enter URL
@@ -247,12 +249,12 @@ export function ProxyViewport({
                   placeholder={isHomeFocused ? 'Search or URL' : ''}
                   autoComplete="off"
                   spellCheck={false}
-                  className="relative z-10 h-full w-full min-w-0 bg-transparent px-1 font-mono text-sm text-white placeholder:font-sans placeholder:text-white/55 focus:outline-none"
+                  className="relative z-10 h-full w-full min-w-0 bg-transparent px-1 font-mono text-[12.5px] text-white placeholder:font-sans placeholder:text-white/55 focus:outline-none"
                 />
                 {shouldAnimatePrompt && (
                   <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 right-1 left-1 flex items-center overflow-hidden font-mono text-sm whitespace-nowrap text-white/58 select-none"
+                    className="pointer-events-none absolute inset-y-0 right-1 left-1 flex items-center overflow-hidden font-mono text-[12.5px] whitespace-nowrap text-white/58 select-none"
                   >
                     <span>{animatedPromptText}</span>
                     <span className="typewriter-caret ml-[1px] inline-block h-[1.05em] w-[1.5px] shrink-0 bg-white/60" />
@@ -264,9 +266,9 @@ export function ProxyViewport({
                 disabled={!isReady}
                 aria-label="Open URL"
                 title="Go"
-                className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/85 hover:bg-white/16 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/85 hover:bg-white/16 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-30"
               >
-                <CornerDownLeft className="h-4 w-4" />
+                <CornerDownLeft className="h-3.5 w-3.5" />
               </button>
             </form>
 
@@ -285,8 +287,8 @@ export function ProxyViewport({
                     : headlessEngine === 'lightpanda';
 
               return (
-                <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-0.5 text-[11px]">
-                  <div role="group" aria-label="Home proxy mode" className="flex items-center gap-2.5">
+                <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 pl-0.5 text-[10px]">
+                  <div role="group" aria-label="Home proxy mode" className="flex items-center gap-2">
                     {(['browser', 'browser_plus', 'headless', 'html'] as const).map((m) => {
                       const active = mode === m;
                       const label =
@@ -311,7 +313,7 @@ export function ProxyViewport({
                           aria-pressed={active}
                           title={vbpDisabledNotice || label}
                           onClick={() => onModeChange(m)}
-                          className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 ${
+                          className={`cursor-pointer bg-transparent p-0 text-[10px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 ${
                             active
                               ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
                               : 'text-white/62 hover:text-white/95'
@@ -345,7 +347,7 @@ export function ProxyViewport({
                                     : eng.label
                               }
                               onClick={() => onHeadlessEngineChange(eng.id)}
-                              className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                              className={`cursor-pointer bg-transparent p-0 text-[10px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
                                 active
                                   ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
                                   : 'text-white/62 hover:text-white/95'
@@ -383,7 +385,7 @@ export function ProxyViewport({
                                     : 'Screenshot'
                               }
                               onClick={() => onSwitchRenderMode(rm)}
-                              className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                              className={`cursor-pointer bg-transparent p-0 text-[10px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-45 ${
                                 active
                                   ? 'font-medium text-white underline decoration-white/70 underline-offset-4'
                                   : 'text-white/62 hover:text-white/95'
@@ -401,22 +403,22 @@ export function ProxyViewport({
             })()}
 
             {statusMessage && (
-              <p className="mt-3.5 pl-0.5 text-xs tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
+              <p className="mt-3 pl-0.5 text-[11px] tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
                 {statusMessage}
               </p>
             )}
           </div>
 
-          <div className="absolute top-4 right-6 flex items-center gap-3 sm:top-6 sm:right-9">
+          <div className="absolute top-3.5 right-5 flex items-center gap-2.5 sm:top-5 sm:right-8">
             <a
               href="https://github.com/nkb45"
               target="_blank"
               rel="noopener noreferrer"
               aria-label="GitHub (nkb45)"
               title="GitHub (nkb45)"
-              className="flex h-7 w-7 items-center justify-center rounded-md text-white/65 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-white/65 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70"
             >
-              <Github className="h-[17px] w-[17px]" aria-hidden="true" />
+              <Github className="h-[15px] w-[15px]" aria-hidden="true" />
             </a>
             <a
               href="https://discord.com/users/930776916317855774"
@@ -424,12 +426,12 @@ export function ProxyViewport({
               rel="noopener noreferrer"
               aria-label="Discord"
               title="Discord"
-              className="flex h-7 w-7 items-center justify-center rounded-md text-white/65 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-white/65 drop-shadow-[0_1px_8px_rgba(0,0,0,0.75)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70"
             >
               <svg
                 viewBox="0 0 24 24"
                 fill="currentColor"
-                className="h-[18px] w-[18px]"
+                className="h-[16px] w-[16px]"
                 aria-hidden="true"
               >
                 <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z" />
@@ -437,18 +439,31 @@ export function ProxyViewport({
             </a>
           </div>
 
-          {onRotateKey && (
+          <div className="absolute right-5 bottom-4.5 flex items-center gap-3.5 sm:right-8 sm:bottom-5.5">
+            {onRotateKey && (
+              <button
+                type="button"
+                onClick={onRotateKey}
+                disabled={isRotatingKey}
+                aria-label="Rotate encryption keys"
+                title="Rotate encryption keys (HrzEngine & HTML)"
+                className="cursor-pointer bg-transparent p-0 text-[10px] font-medium tracking-[0.01em] text-white/65 [text-shadow:0_1px_8px_rgba(0,0,0,0.92)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-wait disabled:opacity-45"
+              >
+                {isRotatingKey ? 'Rotating...' : 'Rotate key'}
+              </button>
+            )}
             <button
               type="button"
-              onClick={onRotateKey}
-              disabled={isRotatingKey}
-              aria-label="Rotate encryption keys"
-              title="Rotate encryption keys (HrzEngine & HTML)"
-              className="absolute right-6 bottom-5 cursor-pointer bg-transparent p-0 text-[11px] font-medium tracking-[0.01em] text-white/65 [text-shadow:0_1px_8px_rgba(0,0,0,0.92)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-wait disabled:opacity-45 sm:right-9 sm:bottom-6"
+              onClick={() => setIsHelpOpen(true)}
+              aria-label="Help"
+              title="Help (JA / EN)"
+              className="cursor-pointer bg-transparent p-0 text-[10px] font-medium tracking-[0.01em] text-white/65 [text-shadow:0_1px_8px_rgba(0,0,0,0.92)] transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70"
             >
-              {isRotatingKey ? 'Rotating...' : 'Rotate key'}
+              Help
             </button>
-          )}
+          </div>
+
+          <HomeHelpDialog open={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
         </div>
       ) : null}
 

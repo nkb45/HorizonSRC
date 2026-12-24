@@ -56,7 +56,7 @@ interface AddressToolbarProps {
 }
 
 const iconButtonClass =
-  'flex h-6.5 w-6 sm:w-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/65 hover:bg-white/[0.10] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent';
+  'flex h-[23px] w-[22px] sm:w-[25px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/65 hover:bg-white/[0.10] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent';
 
 export function AddressToolbar({
   urlInput,
@@ -118,7 +118,7 @@ export function AddressToolbar({
 
   return (
     <header
-      className={`relative flex h-9 shrink-0 items-center gap-0.5 border-b px-1 transition-colors duration-300 sm:gap-1 sm:px-2 ${
+      className={`relative flex h-8 shrink-0 items-center gap-0.5 border-b px-1 transition-colors duration-300 sm:gap-1 sm:px-2 ${
         isHome
           ? 'border-white/[0.06] bg-neutral-950/16 backdrop-blur-md backdrop-saturate-125'
           : 'border-white/[0.12] bg-neutral-950/48 shadow-[0_6px_24px_rgba(0,0,0,0.32)] backdrop-blur-2xl backdrop-saturate-150'
@@ -133,7 +133,7 @@ export function AddressToolbar({
           title="Back"
           className={iconButtonClass}
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
+          <ArrowLeft className="h-3 w-3" />
         </button>
         <button
           type="button"
@@ -143,7 +143,7 @@ export function AddressToolbar({
           title="Forward"
           className={iconButtonClass}
         >
-          <ArrowRight className="h-3.5 w-3.5" />
+          <ArrowRight className="h-3 w-3" />
         </button>
         <button
           type="button"
@@ -153,7 +153,7 @@ export function AddressToolbar({
           title="Reload (Ctrl+R)"
           className={iconButtonClass}
         >
-          <RotateCw className={`h-3 w-3 ${isLoading ? 'animate-spin' : ''}`} />
+          <RotateCw className={`h-[11px] w-[11px] ${isLoading ? 'animate-spin' : ''}`} />
         </button>
         <button
           type="button"
@@ -162,13 +162,13 @@ export function AddressToolbar({
           title="Home"
           className={iconButtonClass}
         >
-          <Home className="h-3.5 w-3.5" />
+          <Home className="h-3 w-3" />
         </button>
       </nav>
 
       <form
         onSubmit={handleSubmit}
-        className={`mx-0.5 flex h-6.5 min-w-0 flex-1 items-center rounded-[3px] border border-white/[0.14] bg-white/[0.07] px-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] transition-colors sm:mx-1 ${urlBarFocusClass}`}
+        className={`mx-0.5 flex h-[23px] min-w-0 flex-1 items-center rounded-[3px] border border-white/[0.14] bg-white/[0.07] px-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] transition-colors sm:mx-1 ${urlBarFocusClass}`}
       >
         {mode === 'html' && session.status === 'error' ? (
           <button
@@ -176,7 +176,7 @@ export function AddressToolbar({
             onClick={onRotateKey}
             aria-label="Retry connection"
             title={sessionTitle}
-            className="flex h-5 shrink-0 cursor-pointer items-center rounded-[2px] px-1 text-[11px] whitespace-nowrap text-red-300 hover:bg-red-500/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+            className="flex h-[18px] shrink-0 cursor-pointer items-center rounded-[2px] px-1 text-[10px] whitespace-nowrap text-red-300 hover:bg-red-500/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
           >
             <span>Retry</span>
           </button>
@@ -200,7 +200,7 @@ export function AddressToolbar({
           placeholder="Search or URL"
           autoComplete="off"
           spellCheck={false}
-          className="h-full min-w-0 flex-1 bg-transparent px-1 font-mono text-[12px] text-white placeholder:font-sans placeholder:text-white/48 focus:outline-none"
+          className="h-full min-w-0 flex-1 bg-transparent px-1 font-mono text-[11px] text-white placeholder:font-sans placeholder:text-white/48 focus:outline-none"
         />
 
         <button
@@ -208,9 +208,9 @@ export function AddressToolbar({
           disabled={!isReady}
           aria-label="Go"
           title="Go"
-          className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/60 hover:bg-white/12 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30"
+          className="flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/60 hover:bg-white/12 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30"
         >
-          <CornerDownLeft className="h-3 w-3" />
+          <CornerDownLeft className="h-[11px] w-[11px]" />
         </button>
       </form>
 
