@@ -12,9 +12,17 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # Install dependencies (repo ships bun.lock where vite@8.4.5 + esbuild@0.25.12 are resolved;
-# npm 10 requires --legacy-peer-deps due to vite's peerOptional esbuild range)
+# npm 10 requires --legacy-peer-deps due to vite's peerOptional esbuild range).
+# Use --ignore-scripts here so obscura-node does not download before ca-certificates are installed
+# (its postinstall runs explicitly below) and bufferutil does not fail trying to run node-gyp-build
+# without python3/make/g++ in node:22-bookworm-slim (it falls back to pure JS automatically).
 COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps --no-audit --no-fund; else npm install --legacy-peer-deps --no-audit --no-fund; fi
+RUN if [ -f package-lock.json ]; then \
+      NODE_OBSCURA_SKIP_DOWNLOAD=1 npm ci --legacy-peer-deps --no-audit --no-fund --ignore-scripts \
+      || NODE_OBSCURA_SKIP_DOWNLOAD=1 npm install --legacy-peer-deps --no-audit --no-fund --ignore-scripts; \
+    else \
+      NODE_OBSCURA_SKIP_DOWNLOAD=1 npm install --legacy-peer-deps --no-audit --no-fund --ignore-scripts; \
+    fi
 
 # Install Playwright Chromium headless-shell + Obscura binary + pinned Lightpanda binary (~74 MB)
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
