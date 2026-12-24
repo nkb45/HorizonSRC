@@ -330,6 +330,8 @@ export function useHorizonBrowser() {
 
   const aesKeyRef = useRef<CryptoKey | null>(null);
   const pendingAesKeyRef = useRef<CryptoKey | null>(null);
+  const handshakeAttemptRef = useRef<number>(0);
+  const fallbackAbortRef = useRef<AbortController | null>(null);
   const iframeMapRef = useRef<Map<string, HTMLIFrameElement>>(new Map());
   const sessionRef = useRef<SessionState>(session);
   sessionRef.current = session;
@@ -356,7 +358,121 @@ export function useHorizonBrowser() {
     return Boolean(expected && source === expected.contentWindow);
   }, []);
 
+  const requestStateSync = useCallback((sid: string) => {
+    setStateSyncSrc(`/api/state/sync?sid=${encodeURIComponent(sid)}&ts=${Date.now()}`);
+  }, []);
+
+  const isSessionReady = useCallback(() => sessionRef.current.status === 'ready', []);
+
+  const performJsonKeyExchangeFallback = useCallback(
+    async (attemptId: number) => {
+      if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+        return;
+      }
+
+      fallbackAbortRef.current?.abort();
+      const controller = new AbortController();
+      fallbackAbortRef.current = controller;
+
+      try {
+        const bootRes = await fetch(`/api/crypto/bootstrap?format=json&ts=${Date.now()}`, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        if (!bootRes.ok) {
+          throw new Error(`Bootstrap failed (${bootRes.status}).`);
+        }
+        const bootData = (await bootRes.json()) as {
+          keyId?: string;
+          serverPublicKey?: string;
+        };
+        if (typeof bootData.keyId !== 'string' || typeof bootData.serverPublicKey !== 'string') {
+          throw new Error('Invalid key bootstrap response.');
+        }
+
+        if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+          return;
+        }
+
+        setSession((prev) =>
+          prev.status === 'ready' ? prev : { ...prev, status: 'exchanging', error: null }
+        );
+
+        const clientPair = await generateClientEcdhKeyPair();
+        const aesKey = await deriveAes256GcmKey(
+          clientPair.privateKey,
+          bootData.serverPublicKey,
+          bootData.keyId
+        );
+
+        if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+          return;
+        }
+
+        const exchangeRes = await fetch('/api/crypto/exchange?format=json', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            keyId: bootData.keyId,
+            clientPublicKey: clientPair.publicKeyBase64Url,
+          }),
+          signal: controller.signal,
+        });
+        const exData = (await exchangeRes.json().catch(() => null)) as {
+          sessionId?: string;
+          csrfSecret?: string;
+          expiresAt?: number;
+          error?: string;
+        } | null;
+
+        if (!exchangeRes.ok || !exData?.sessionId || !exData?.csrfSecret) {
+          throw new Error(exData?.error || `Key exchange failed (${exchangeRes.status}).`);
+        }
+
+        if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+          return;
+        }
+
+        aesKeyRef.current = aesKey;
+        pendingAesKeyRef.current = null;
+        setSession({
+          status: 'ready',
+          sessionId: exData.sessionId,
+          csrfSecret: exData.csrfSecret,
+          expiresAt: typeof exData.expiresAt === 'number' ? exData.expiresAt : null,
+          error: null,
+        });
+        requestStateSync(exData.sessionId);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+          return;
+        }
+        pendingAesKeyRef.current = null;
+        setSession({
+          status: 'error',
+          sessionId: null,
+          csrfSecret: null,
+          expiresAt: null,
+          error: err instanceof Error ? err.message : 'Key exchange failed.',
+        });
+      }
+    },
+    [isSessionReady, requestStateSync]
+  );
+
   const triggerKeyExchange = useCallback(() => {
+    handshakeAttemptRef.current += 1;
+    fallbackAbortRef.current?.abort();
+    fallbackAbortRef.current = null;
     aesKeyRef.current = null;
     pendingAesKeyRef.current = null;
     setSession({
@@ -369,12 +485,21 @@ export function useHorizonBrowser() {
     setCryptoBootstrapSrc(`/api/crypto/bootstrap?ts=${Date.now()}`);
   }, []);
 
-  // Add handshake timeout so UI never stays silently stuck
+  // Fall back to direct same-origin JSON handshake if the hidden iframe bridge stalls,
+  // and keep a generous timeout for cold starts (e.g., Render Free tier).
   useEffect(() => {
     if (session.status !== 'initializing' && session.status !== 'exchanging') {
       return;
     }
-    const timer = window.setTimeout(() => {
+    const attemptId = handshakeAttemptRef.current;
+    const fallbackTimer = window.setTimeout(() => {
+      if (handshakeAttemptRef.current === attemptId && sessionRef.current.status !== 'ready') {
+        void performJsonKeyExchangeFallback(attemptId);
+      }
+    }, 2_500);
+    const timeoutTimer = window.setTimeout(() => {
+      if (handshakeAttemptRef.current !== attemptId) return;
+      fallbackAbortRef.current?.abort();
       setSession((prev) =>
         prev.status === 'ready' || prev.status === 'error'
           ? prev
@@ -386,13 +511,12 @@ export function useHorizonBrowser() {
               error: 'Connection timed out.',
             }
       );
-    }, 10_000);
-    return () => window.clearTimeout(timer);
-  }, [session.status]);
-
-  const requestStateSync = useCallback((sid: string) => {
-    setStateSyncSrc(`/api/state/sync?sid=${encodeURIComponent(sid)}&ts=${Date.now()}`);
-  }, []);
+    }, 25_000);
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      window.clearTimeout(timeoutTimer);
+    };
+  }, [performJsonKeyExchangeFallback, session.status]);
 
   const syncTabsToDb = useCallback(async (nextTabs: BrowserTab[], nextActiveId: string) => {
     const curSession = sessionRef.current;
@@ -434,20 +558,30 @@ export function useHorizonBrowser() {
           typeof data.keyId === 'string' &&
           typeof data.serverPublicKey === 'string'
         ) {
+          if (isSessionReady()) return;
+          const attemptId = handshakeAttemptRef.current;
           try {
-            setSession((prev) => ({ ...prev, status: 'exchanging', error: null }));
+            setSession((prev) =>
+              prev.status === 'ready' ? prev : { ...prev, status: 'exchanging', error: null }
+            );
             const clientPair = await generateClientEcdhKeyPair();
             const aesKey = await deriveAes256GcmKey(
               clientPair.privateKey,
               data.serverPublicKey,
               data.keyId
             );
+            if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+              return;
+            }
             pendingAesKeyRef.current = aesKey;
             submitHiddenFormPost('/api/crypto/exchange', CRYPTO_BRIDGE_NAME, {
               keyId: data.keyId,
               clientPublicKey: clientPair.publicKeyBase64Url,
             });
           } catch (err) {
+            if (handshakeAttemptRef.current !== attemptId || isSessionReady()) {
+              return;
+            }
             setSession({
               status: 'error',
               sessionId: null,
@@ -464,6 +598,10 @@ export function useHorizonBrowser() {
           typeof data.sessionId === 'string' &&
           typeof data.csrfSecret === 'string'
         ) {
+          if (sessionRef.current.status === 'ready') return;
+          if (!pendingAesKeyRef.current) return;
+          fallbackAbortRef.current?.abort();
+          fallbackAbortRef.current = null;
           aesKeyRef.current = pendingAesKeyRef.current;
           pendingAesKeyRef.current = null;
           setSession({
@@ -478,6 +616,7 @@ export function useHorizonBrowser() {
         }
 
         if (data.type === 'HORIZON_SESSION_ERROR') {
+          if (sessionRef.current.status === 'ready') return;
           pendingAesKeyRef.current = null;
           setSession({
             status: 'error',
@@ -560,7 +699,7 @@ export function useHorizonBrowser() {
     window.addEventListener('message', handleMessage);
     triggerKeyExchange();
     return () => window.removeEventListener('message', handleMessage);
-  }, [requestStateSync, triggerKeyExchange]);
+  }, [isSessionReady, requestStateSync, triggerKeyExchange]);
 
   const navigateTab = useCallback(
     async (

@@ -39,6 +39,9 @@ export default defineConfig(() => {
       },
     },
     server: {
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: true as const,
       // Allow disabling HMR and file watching via DISABLE_HMR=true to reduce CPU usage
       // and avoid reload flicker during automated edits.
       hmr: process.env.DISABLE_HMR !== 'true',

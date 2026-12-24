@@ -44,15 +44,23 @@ function sendStateBridge(
   );
 }
 
+function normalizeHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.endsWith(':443')) return trimmed.slice(0, -4);
+  if (trimmed.endsWith(':80')) return trimmed.slice(0, -3);
+  return trimmed;
+}
+
 function isSameOriginPost(req: import('express').Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
   const candidates = [req.headers['x-forwarded-host'], req.headers.host]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .flatMap((v) => v.split(',').map((part) => part.trim()));
+    .flatMap((v) => v.split(',').map((part) => normalizeHost(part)));
+  if (candidates.length === 0) return false;
   try {
     const parsedOrigin = new URL(origin);
-    return candidates.includes(parsedOrigin.host);
+    return candidates.includes(normalizeHost(parsedOrigin.host));
   } catch {
     return false;
   }

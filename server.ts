@@ -25,10 +25,15 @@ export async function createHorizonServer() {
 
   // Optional strict HTTPS enforcement when REQUIRE_HTTPS=true in production
   app.use((req, res, next) => {
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const protoHeader = req.headers['x-forwarded-proto'];
+    const forwardedProto =
+      typeof protoHeader === 'string'
+        ? protoHeader.split(',')[0].trim().toLowerCase()
+        : '';
+    const isHttps = req.secure || forwardedProto === 'https';
     if (isHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    } else if (config.requireHttps && config.isProduction) {
+    } else if (config.requireHttps && config.isProduction && req.path !== '/api/health') {
       res.status(403).type('text/plain').send('HTTPS is required for HorizonSRC');
       return;
     }

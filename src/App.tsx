@@ -580,7 +580,9 @@ export default function App() {
   const handleModeChange = useCallback(
     (nextMode: ProxyMode) => {
       setMode(nextMode);
-      if (nextMode === 'headless') {
+      if (nextMode === 'html' && browser.session.status === 'error') {
+        browser.triggerKeyExchange();
+      } else if (nextMode === 'headless') {
         refreshHeadlessStatus();
       } else if (activeTab.proxyMode === 'headless' || headlessTabMapRef.current[activeTab.id]) {
         // Release the active tab's headless page (and its engine if it was the last tab for that engine)
@@ -598,6 +600,7 @@ export default function App() {
       activeTab.currentUrl,
       activeTab.id,
       activeTab.proxyMode,
+      browser,
       closeOrReleaseHeadlessTab,
       navigateUnified,
       refreshHeadlessStatus,
