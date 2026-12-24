@@ -101,6 +101,32 @@
   animation: dropdown-panel-enter 140ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes drawer-slide-in {
+  from {
+    transform: translate3d(100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes drawer-slide-out {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.drawer-slide-in {
+  animation: drawer-slide-in 260ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.drawer-slide-out {
+  animation: drawer-slide-out 220ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
 @keyframes caret-blink {
   0%, 48% {
     opacity: 1;
@@ -125,7 +151,9 @@
   .wallpaper-enter,
   .settings-panel-enter,
   .settings-panel-exit,
-  .dropdown-panel-enter {
+  .dropdown-panel-enter,
+  .drawer-slide-in,
+  .drawer-slide-out {
     animation: none;
   }
 

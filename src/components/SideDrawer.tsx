@@ -1,6 +1,8 @@
 import { Clock, Search, Star, Trash2, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { BookmarkItem, HistoryItem } from '../core/types';
+
+const DRAWER_CLOSE_MS = 220;
 
 interface SideDrawerProps {
   isOpen: boolean;
@@ -50,6 +52,48 @@ export function SideDrawer({
 }: SideDrawerProps) {
   const [section, setSection] = useState<'bookmarks' | 'history'>('bookmarks');
   const [query, setQuery] = useState('');
+  const [rendered, setRendered] = useState(isOpen);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+
+    if (isOpen) {
+      setClosing(false);
+      setRendered(true);
+      return;
+    }
+
+    if (!rendered) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) {
+      setClosing(false);
+      setRendered(false);
+      return;
+    }
+
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+      closeTimerRef.current = null;
+    }, DRAWER_CLOSE_MS);
+  }, [isOpen, rendered]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -82,14 +126,13 @@ export function SideDrawer({
     );
   }, [history, normalizedQuery]);
 
+  if (!rendered) return null;
+
   return (
     <aside
       aria-label="Bookmarks and history"
-      aria-hidden={!isOpen}
-      className={`absolute inset-y-0 right-0 z-30 flex w-[min(85vw,264px)] flex-col border-l border-white/[0.14] bg-neutral-950/82 text-white shadow-[-14px_0_40px_rgba(0,0,0,0.48),inset_1px_0_0_rgba(255,255,255,0.08)] backdrop-blur-2xl backdrop-saturate-150 transition-[transform,opacity,visibility] duration-260 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none md:w-64 ${
-        isOpen
-          ? 'visible translate-x-0 opacity-100'
-          : 'invisible pointer-events-none translate-x-full opacity-95'
+      className={`absolute inset-y-0 right-0 z-30 flex w-[min(85vw,264px)] flex-col border-l border-white/[0.14] bg-neutral-950/78 text-white shadow-[-14px_0_40px_rgba(0,0,0,0.48),inset_1px_0_0_rgba(255,255,255,0.08)] backdrop-blur-2xl backdrop-saturate-150 will-change-transform md:w-64 ${
+        closing ? 'drawer-slide-out pointer-events-none' : 'drawer-slide-in'
       }`}
     >
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/[0.12] px-3">
