@@ -22,7 +22,10 @@ import {
   isProxyOriginHostMatch,
   isProxyOriginRequest,
 } from './server/vbrowserPlus/originHelper.ts';
-import { createScramjetProxyApp } from './server/vbrowserPlus/scramjetProxyApp.ts';
+import {
+  createScramjetProxyApp,
+  createScramjetRuntimeRouter,
+} from './server/vbrowserPlus/scramjetProxyApp.ts';
 import { WispTokenManager } from './server/vbrowserPlus/wispAuth.ts';
 import { attachWispGateway } from './server/vbrowserPlus/wispGateway.ts';
 
@@ -102,6 +105,9 @@ export async function createHorizonServer(deps: HorizonServerDeps = {}) {
 
   app.use('/api/crypto', createCryptoRouter());
   app.use('/', createVBrowserPlusRouter({ appConfig: config, tokenManager: wispTokenManager }));
+  if (config.vbrowserPlusEnabled && config.vbrowserPlusAllowSameOrigin) {
+    app.use('/', createScramjetRuntimeRouter(config));
+  }
   app.use('/', createHeadlessRouter());
   app.use('/api', createStateRouter({ bookmarksRepo, historyRepo, tabsRepo }));
   app.use('/', createBrowserProxyRouter());

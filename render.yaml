@@ -16,6 +16,13 @@ services:
         value: "10000"
       - key: REQUIRE_HTTPS
         value: "true"
+      - key: VBROWSER_PLUS_ENABLED
+        value: "true"
+      # WARNING: Single-origin trial mode for 1-service/1-domain Render deployments.
+      # Proxied pages share the main app origin (not isolated from /api/*).
+      # Set SCRAMJET_PROXY_ORIGIN (2 custom domains) and change this to "false" for full isolation.
+      - key: VBROWSER_PLUS_ALLOW_SAME_ORIGIN
+        value: "true"
       - key: HEADLESS_ENABLED
         value: "true"
       # Default engine: chromium | obscura | lightpanda (strictly 1 engine runs at a time)

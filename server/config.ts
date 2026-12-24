@@ -43,6 +43,7 @@ export interface AppConfig {
   headlessBlockHeavyMedia: boolean;
   headlessScreencastQuality: number;
   vbrowserPlusEnabled: boolean;
+  vbrowserPlusAllowSameOrigin: boolean;
   mainAppOrigin: string | undefined;
   scramjetProxyOrigin: string | undefined;
   scramjetProxyPort: number;
@@ -158,6 +159,7 @@ export function loadConfig(): AppConfig {
     headlessBlockHeavyMedia: parseBoolean(process.env.HEADLESS_BLOCK_HEAVY_MEDIA, false),
     headlessScreencastQuality: Math.min(90, Math.max(30, quality)),
     vbrowserPlusEnabled: parseBoolean(process.env.VBROWSER_PLUS_ENABLED, true),
+    vbrowserPlusAllowSameOrigin: parseBoolean(process.env.VBROWSER_PLUS_ALLOW_SAME_ORIGIN, false),
     mainAppOrigin: parseOptionalOrigin(process.env.MAIN_APP_ORIGIN),
     scramjetProxyOrigin: parseOptionalOrigin(process.env.SCRAMJET_PROXY_ORIGIN),
     scramjetProxyPort: parsePortOrZero(process.env.SCRAMJET_PROXY_PORT, isProduction ? 0 : 3001),

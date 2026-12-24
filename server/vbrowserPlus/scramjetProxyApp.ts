@@ -514,43 +514,44 @@ window.addEventListener('message', async (event) => {
 postToParent({ type: 'VBP_HOST_BOOTED' });
 `;
 
-export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): express.Express {
-  const app = express();
-  app.set('trust proxy', 1);
-  app.disable('x-powered-by');
-
-  // Strict transport and isolation headers on the separate Scramjet proxy origin
-  app.use((req, res, next) => {
-    const protoHeader = req.headers['x-forwarded-proto'];
-    const forwardedProto =
-      typeof protoHeader === 'string'
-        ? protoHeader.split(',')[0].trim().toLowerCase()
-        : '';
-    const isHttps = req.secure || forwardedProto === 'https';
-    if (isHttps) {
-      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    } else if (appConfig.requireHttps && appConfig.isProduction) {
-      res.status(403).type('text/plain').send('HTTPS is required');
-      return;
-    }
-
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader(
-      'Permissions-Policy',
-      'geolocation=(), camera=(), microphone=(), payment=(), usb=()'
-    );
-    next();
-  });
-
-  if (!appConfig.vbrowserPlusEnabled) {
-    app.use((_req, res) => {
-      res.status(403).type('text/plain').send('VBrowser+ is disabled');
-    });
-    return app;
+function applyScramjetSecurityHeaders(
+  appConfig: AppConfig,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const forwardedProto =
+    typeof protoHeader === 'string'
+      ? protoHeader.split(',')[0].trim().toLowerCase()
+      : '';
+  const isHttps = req.secure || forwardedProto === 'https';
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  } else if (appConfig.requireHttps && appConfig.isProduction) {
+    res.status(403).type('text/plain').send('HTTPS is required');
+    return;
   }
 
-  app.get('/sw.js', (_req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Permissions-Policy',
+    'geolocation=(), camera=(), microphone=(), payment=(), usb=()'
+  );
+  next();
+}
+
+export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig): express.Router {
+  const router = express.Router();
+  if (!appConfig.vbrowserPlusEnabled) {
+    return router;
+  }
+
+  const withHeaders: express.RequestHandler = (req, res, next) =>
+    applyScramjetSecurityHeaders(appConfig, req, res, next);
+
+  router.get('/sw.js', withHeaders, (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Service-Worker-Allowed', '/');
     res.setHeader('Cache-Control', 'no-store');
@@ -570,23 +571,23 @@ export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): ex
     },
   };
 
-  app.use('/scramjet', express.static(scramjetPath, staticOptions));
-  app.use('/controller', express.static(controllerPath, staticOptions));
-  app.use('/libcurl', express.static(libcurlDistPath, staticOptions));
+  router.use('/scramjet', withHeaders, express.static(scramjetPath, staticOptions));
+  router.use('/controller', withHeaders, express.static(controllerPath, staticOptions));
+  router.use('/libcurl', withHeaders, express.static(libcurlDistPath, staticOptions));
 
-  app.get('/vbrowser-plus/host.css', (_req, res) => {
+  router.get('/vbrowser-plus/host.css', withHeaders, (_req, res) => {
     res.setHeader('Content-Type', 'text/css; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(HOST_CSS);
   });
 
-  app.get('/vbrowser-plus/host.js', (_req, res) => {
+  router.get('/vbrowser-plus/host.js', withHeaders, (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(HOST_JS);
   });
 
-  app.get('/vbrowser-plus/frame', (req, res) => {
+  router.get('/vbrowser-plus/frame', withHeaders, (req, res) => {
     const requestedMainOrigin =
       typeof req.query.mainOrigin === 'string' ? req.query.mainOrigin : null;
     const allowedMainOrigin = resolveAllowedMainOriginForProxy(
@@ -640,6 +641,25 @@ export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): ex
 </html>
 `);
   });
+
+  return router;
+}
+
+export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): express.Express {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  app.use((req, res, next) => applyScramjetSecurityHeaders(appConfig, req, res, next));
+
+  if (!appConfig.vbrowserPlusEnabled) {
+    app.use((_req, res) => {
+      res.status(403).type('text/plain').send('VBrowser+ is disabled');
+    });
+    return app;
+  }
+
+  app.use('/', createScramjetRuntimeRouter(appConfig));
 
   // Never expose main-app /api/* or legacy proxy routes on the separate Scramjet proxy origin
   app.use((req, res) => {

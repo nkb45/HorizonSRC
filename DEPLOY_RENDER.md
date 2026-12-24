@@ -31,6 +31,7 @@ HorizonSRC runs four independent modes inside a single Node.js + Express + WebSo
 | `REQUIRE_HTTPS` | `false` | `true` | Enforce HTTPS in production |
 | `PROXY_SECRET_KEY` | (ephemeral) | (set secret) | Secret used to sign VBrowser+ Wisp short-lived tokens |
 | `VBROWSER_PLUS_ENABLED` | `true` | `true` | Enable/disable VBrowser+ (Scramjet + Wisp) mode |
+| `VBROWSER_PLUS_ALLOW_SAME_ORIGIN` | `false` | `true` (trial) | Allow single-origin/single-service VBrowser+ trial mode when no separate `SCRAMJET_PROXY_ORIGIN` is set (NOT isolated from `/api/*`; set `false` once using 2 domains) |
 | `MAIN_APP_ORIGIN` | (auto) | `https://app.example.com` | Explicit main-app origin allowed in proxy `frame-ancestors` & `postMessage` |
 | `SCRAMJET_PROXY_ORIGIN` | (unset) | `https://proxy.example.com` | Required separate hostname origin for Scramjet assets, `sw.js`, and `/vbrowser-plus/frame` |
 | `SCRAMJET_PROXY_PORT` | `3001` (dev) / `0` (prod) | `0` | Extra local HTTP port for separate proxy origin (`0` in single-port Render production) |

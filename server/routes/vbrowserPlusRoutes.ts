@@ -71,6 +71,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
       available: resolved.available,
       proxyOrigin: resolved.proxyOrigin,
       mainOrigin,
+      sameOrigin: resolved.sameOrigin,
       unavailableReason: resolved.reason,
       tokenTtlMs: appConfig.wispTokenTtlMs,
     });
@@ -101,7 +102,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
 
     const mainOrigin = getMainRequestOrigin(req, appConfig);
     const normalizedProxy = normalizeOrigin(resolved.proxyOrigin);
-    if (!mainOrigin || !normalizedProxy || mainOrigin === normalizedProxy) {
+    if (!mainOrigin || !normalizedProxy || (mainOrigin === normalizedProxy && !resolved.sameOrigin)) {
       res.status(500).json({
         ok: false,
         code: 'ORIGIN_SEPARATION_REQUIRED',
@@ -117,6 +118,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
 
     logger.info('vbrowser_plus.session.minted', {
       proxyOrigin: normalizedProxy,
+      sameOrigin: resolved.sameOrigin,
       expiresInMs: appConfig.wispTokenTtlMs,
     });
 
@@ -128,6 +130,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
       wispUrl,
       proxyOrigin: normalizedProxy,
       mainOrigin,
+      sameOrigin: resolved.sameOrigin,
     });
   });
 

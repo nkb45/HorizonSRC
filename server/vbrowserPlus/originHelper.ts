@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.ts';
 export interface ScramjetOriginResolution {
   available: boolean;
   proxyOrigin: string | null;
+  sameOrigin: boolean;
   reason: string | null;
 }
 
@@ -75,6 +76,7 @@ export function resolveScramjetProxyOrigin(
     return {
       available: false,
       proxyOrigin: null,
+      sameOrigin: false,
       reason: 'VBrowser+ is disabled by server configuration (VBROWSER_PLUS_ENABLED=false).',
     };
   }
@@ -83,15 +85,25 @@ export function resolveScramjetProxyOrigin(
   const configured = normalizeOrigin(appConfig.scramjetProxyOrigin);
   if (configured) {
     if (mainOrigin && configured === mainOrigin) {
+      if (appConfig.vbrowserPlusAllowSameOrigin) {
+        return {
+          available: true,
+          proxyOrigin: configured,
+          sameOrigin: true,
+          reason: null,
+        };
+      }
       return {
         available: false,
         proxyOrigin: null,
+        sameOrigin: false,
         reason: 'SCRAMJET_PROXY_ORIGIN must be a separate origin from the main app.',
       };
     }
     return {
       available: true,
       proxyOrigin: configured,
+      sameOrigin: false,
       reason: null,
     };
   }
@@ -113,15 +125,26 @@ export function resolveScramjetProxyOrigin(
         return {
           available: true,
           proxyOrigin: derived,
+          sameOrigin: false,
           reason: null,
         };
       }
+    }
+
+    if (appConfig.vbrowserPlusAllowSameOrigin && mainOrigin) {
+      return {
+        available: true,
+        proxyOrigin: mainOrigin,
+        sameOrigin: true,
+        reason: null,
+      };
     }
 
     if (!isLoopbackHostname(hostname)) {
       return {
         available: false,
         proxyOrigin: null,
+        sameOrigin: false,
         reason:
           'VBrowser+ requires a separate origin (SCRAMJET_PROXY_ORIGIN). Single-hostname HTTPS preview/reverse-proxy URLs cannot expose port ' +
           `${appConfig.scramjetProxyPort} directly; set SCRAMJET_PROXY_ORIGIN or open locally via http://localhost:${appConfig.port}.`,
@@ -129,9 +152,19 @@ export function resolveScramjetProxyOrigin(
     }
   }
 
+  if (appConfig.vbrowserPlusAllowSameOrigin && mainOrigin) {
+    return {
+      available: true,
+      proxyOrigin: mainOrigin,
+      sameOrigin: true,
+      reason: null,
+    };
+  }
+
   return {
     available: false,
     proxyOrigin: null,
+    sameOrigin: false,
     reason:
       'SCRAMJET_PROXY_ORIGIN is not configured. VBrowser+ requires a separate origin for the Scramjet proxy.',
   };
@@ -162,11 +195,14 @@ export function isProxyOriginRequest(
   );
   if (!reqOrigin) return false;
   const resolved = resolveScramjetProxyOrigin(req, appConfig);
+  if (resolved.sameOrigin) {
+    return false;
+  }
   if (resolved.proxyOrigin && reqOrigin === resolved.proxyOrigin) {
     return true;
   }
   const configured = normalizeOrigin(appConfig.scramjetProxyOrigin);
-  return Boolean(configured && reqOrigin === configured);
+  return Boolean(configured && reqOrigin === configured && configured !== getMainRequestOrigin(req, appConfig));
 }
 
 export function buildWispWsUrl(
@@ -225,10 +261,14 @@ export function resolveAllowedMainOriginForProxy(
     for (const observed of observedMainOrigins) {
       candidates.push(observed);
     }
+
+    if (appConfig.vbrowserPlusAllowSameOrigin && proxyReqOrigin) {
+      candidates.push(proxyReqOrigin);
+    }
   }
 
   const validCandidates = Array.from(new Set(candidates)).filter(
-    (c) => !proxyReqOrigin || c !== proxyReqOrigin
+    (c) => appConfig.vbrowserPlusAllowSameOrigin || !proxyReqOrigin || c !== proxyReqOrigin
   );
 
   if (validCandidates.length === 0) {

@@ -477,3 +477,79 @@ test('Separate proxy origin serves Scramjet/Controller/SW/libcurl, rejects untru
     await closeHttpServer(mainServer);
   }
 });
+
+test('Explicit opt-in same-origin mode serves runtime routes alongside main API without self-blocking and keeps Wisp auth enforced', async () => {
+  clearObservedMainOrigins();
+
+  const sameOriginAppConfig = {
+    ...loadConfig(),
+    port: 3000,
+    mainAppOrigin: undefined,
+    scramjetProxyOrigin: undefined,
+    scramjetProxyPort: 0,
+    vbrowserPlusEnabled: true,
+    vbrowserPlusAllowSameOrigin: true,
+    wispTokenTtlMs: 60_000,
+  };
+
+  const tokenManager = new WispTokenManager({ secret: 'same-origin-test-secret', ttlMs: 60_000 });
+  const { createScramjetRuntimeRouter } = await import('../vbrowserPlus/scramjetProxyApp.ts');
+  const app = express();
+  app.use('/', createVBrowserPlusRouter({ appConfig: sameOriginAppConfig, tokenManager }));
+  app.use('/', createScramjetRuntimeRouter(sameOriginAppConfig));
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  const { server, port } = await startHttpServer(app);
+  attachWispGateway(server, { appConfig: sameOriginAppConfig, tokenManager });
+  const origin = `http://127.0.0.1:${port}`;
+
+  try {
+    const configRes = await fetch(`${origin}/api/vbrowser-plus/config`);
+    assert.equal(configRes.status, 200);
+    const cfg = (await configRes.json()) as { available: boolean; sameOrigin: boolean; proxyOrigin: string };
+    assert.equal(cfg.available, true);
+    assert.equal(cfg.sameOrigin, true);
+    assert.equal(cfg.proxyOrigin, origin);
+
+    const sessionRes = await fetch(`${origin}/api/vbrowser-plus/session`, {
+      method: 'POST',
+      headers: { Origin: origin },
+    });
+    assert.equal(sessionRes.status, 200);
+    const session = (await sessionRes.json()) as { token: string; sameOrigin: boolean; proxyOrigin: string };
+    assert.equal(session.sameOrigin, true);
+    assert.equal(session.proxyOrigin, origin);
+
+    // Main API remains reachable from same origin
+    const healthRes = await fetch(`${origin}/api/health`, { headers: { Origin: origin } });
+    assert.equal(healthRes.status, 200);
+
+    // Scramjet runtime assets and frame are served on the same origin
+    const swRes = await fetch(`${origin}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+
+    const frameRes = await fetch(`${origin}/vbrowser-plus/frame?mainOrigin=${encodeURIComponent(origin)}`);
+    assert.equal(frameRes.status, 200);
+    assert.match(frameRes.headers.get('content-security-policy') || '', new RegExp(`frame-ancestors ${origin}`));
+
+    // Wisp still rejects missing/evil Origin and invalid token in same-origin mode
+    const evilOriginUpgrade = await rawUpgradeStatus(port, `/wisp/${encodeURIComponent(session.token)}/`, {
+      Origin: 'https://evil.example',
+    });
+    assert.equal(evilOriginUpgrade.statusCode, 401);
+
+    const badTokenUpgrade = await rawUpgradeStatus(port, '/wisp/invalid.token/', { Origin: origin });
+    assert.equal(badTokenUpgrade.statusCode, 401);
+
+    // Valid token + matching main origin opens Wisp WebSocket
+    const okUpgrade = await rawUpgradeStatus(port, `/wisp/${encodeURIComponent(session.token)}/`, {
+      Origin: origin,
+    });
+    assert.equal(okUpgrade.statusCode, 101);
+  } finally {
+    await closeHttpServer(server);
+  }
+});

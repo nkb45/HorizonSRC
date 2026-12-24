@@ -3,6 +3,7 @@ export interface VBrowserPlusConfig {
   available: boolean;
   proxyOrigin: string | null;
   mainOrigin: string | null;
+  sameOrigin?: boolean;
   unavailableReason: string | null;
   tokenTtlMs: number;
 }
@@ -14,6 +15,7 @@ export interface VBrowserPlusSession {
   wispUrl: string;
   proxyOrigin: string;
   mainOrigin: string;
+  sameOrigin?: boolean;
 }
 
 export async function getVBrowserPlusConfig(): Promise<VBrowserPlusConfig | null> {
@@ -32,6 +34,7 @@ export async function getVBrowserPlusConfig(): Promise<VBrowserPlusConfig | null
       available: Boolean(data.available),
       proxyOrigin: typeof data.proxyOrigin === 'string' ? data.proxyOrigin : null,
       mainOrigin: typeof data.mainOrigin === 'string' ? data.mainOrigin : null,
+      sameOrigin: Boolean(data.sameOrigin),
       unavailableReason: typeof data.unavailableReason === 'string' ? data.unavailableReason : null,
       tokenTtlMs: typeof data.tokenTtlMs === 'number' ? data.tokenTtlMs : 180_000,
     };
@@ -62,5 +65,6 @@ export async function createVBrowserPlusSession(): Promise<VBrowserPlusSession> 
     wispUrl: data.wispUrl,
     proxyOrigin: data.proxyOrigin,
     mainOrigin: data.mainOrigin || window.location.origin,
+    sameOrigin: Boolean(data.sameOrigin),
   };
 }
