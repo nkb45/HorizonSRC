@@ -6,6 +6,10 @@ import { controllerPath } from '@mercuryworkshop/scramjet-controller/path';
 import { type AppConfig, config as defaultConfig } from '../config.ts';
 import { logger } from '../utils/logger.ts';
 import { resolveAllowedMainOriginForProxy } from './originHelper.ts';
+import {
+  buildSelfContainedCodecFunctionsSource,
+  generateSessionCodecKeyHex,
+} from './urlCodec.ts';
 
 const require = createRequire(import.meta.url);
 const libcurlEntry = require.resolve('@mercuryworkshop/libcurl-transport');
@@ -175,9 +179,17 @@ async function ensureInitialized(wispUrl, expiresAt) {
     transport = new LibcurlClient({ wisp: wispUrl });
     await transport.init();
 
+    const sessionCodec = {
+      encode: __VBP_CODEC_ENCODE__,
+      decode: __VBP_CODEC_DECODE__,
+    };
+
     controller = new globalThis.$scramjetController.Controller({
       serviceworker: activeSw,
       transport,
+      config: {
+        codec: sessionCodec,
+      },
     });
     await controller.wait();
 
@@ -218,11 +230,18 @@ function setActiveTabVisibility(tabId) {
 
 function extractFallbackDecodedUrl(frame, iframe) {
   try {
-    const rawPath = iframe.contentWindow?.location?.pathname || '';
+    const loc = iframe.contentWindow?.location;
+    const rawPath = loc?.pathname || '';
+    const rawHash = loc?.hash ? loc.hash.slice(1) : '';
     const prefix = frame.prefix || '/~/sj/';
     if (rawPath.startsWith(prefix)) {
       const encoded = rawPath.slice(prefix.length);
-      if (encoded) return decodeURIComponent(encoded);
+      if (encoded) {
+        const decodeFn = controller?.config?.codec?.decode || decodeURIComponent;
+        const decodedBase = decodeFn(encoded);
+        const decodedHash = rawHash ? decodeFn(rawHash) : '';
+        return decodedBase + (decodedHash ? '#' + decodedHash : '');
+      }
     }
   } catch {
     // ignore
@@ -582,9 +601,15 @@ export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig
   });
 
   router.get('/vbrowser-plus/host.js', withHeaders, (_req, res) => {
+    const { encodeSource, decodeSource } = buildSelfContainedCodecFunctionsSource(
+      generateSessionCodecKeyHex()
+    );
+    const renderedHostJs = HOST_JS
+      .replace('__VBP_CODEC_ENCODE__', () => encodeSource)
+      .replace('__VBP_CODEC_DECODE__', () => decodeSource);
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.send(HOST_JS);
+    res.send(renderedHostJs);
   });
 
   router.get('/vbrowser-plus/frame', withHeaders, (req, res) => {

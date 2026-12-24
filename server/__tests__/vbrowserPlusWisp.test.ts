@@ -553,3 +553,61 @@ test('Explicit opt-in same-origin mode serves runtime routes alongside main API 
     await closeHttpServer(server);
   }
 });
+
+test('VBrowser+ ChaCha20-SIV URL codec encrypts URLs deterministically, stays URL-safe, and runs self-contained via toString()', async () => {
+  const vm = await import('node:vm');
+  const { buildSelfContainedCodecFunctionsSource, generateSessionCodecKeyHex } = await import(
+    '../vbrowserPlus/urlCodec.ts'
+  );
+
+  const keyA = generateSessionCodecKeyHex();
+  const keyB = generateSessionCodecKeyHex();
+  assert.notEqual(keyA, keyB);
+
+  const makeCodec = (keyHex: string) => {
+    const { encodeSource, decodeSource } = buildSelfContainedCodecFunctionsSource(keyHex);
+    const sandbox = { TextEncoder, TextDecoder, Uint8Array, Uint32Array, btoa, atob, parseInt, String };
+    const encode = vm.runInNewContext(`(${encodeSource})`, sandbox) as (s: string) => string;
+    const decode = vm.runInNewContext(`(${decodeSource})`, sandbox) as (s: string) => string;
+    // Re-evaluate .toString() directly inside a fresh empty context to mimic Scramjet iframe/worker injection
+    const encodeRebuilt = vm.runInNewContext(`(${encode.toString()})`, sandbox) as (s: string) => string;
+    const decodeRebuilt = vm.runInNewContext(`(${decode.toString()})`, sandbox) as (s: string) => string;
+    return { encode: encodeRebuilt, decode: decodeRebuilt };
+  };
+
+  const codecA = makeCodec(keyA);
+  const codecB = makeCodec(keyB);
+
+  const samples = [
+    'https://example.com/',
+    'https://example.com/search?q=秘密の検索&page=2',
+    'https://react.dev/learn/thinking-in-react',
+    'section-1',
+    'a',
+    'x'.repeat(300),
+  ];
+
+  assert.equal(codecA.encode(''), '');
+  assert.equal(codecA.decode(''), '');
+
+  for (const url of samples) {
+    const enc1 = codecA.encode(url);
+    const enc2 = codecA.encode(url);
+    const encB = codecB.encode(url);
+
+    // Deterministic per session (prevents Scramjet 307 redirect loops)
+    assert.equal(enc1, enc2);
+    // Distinct per session key
+    assert.notEqual(enc1, encB);
+    // Strictly URL-safe unpadded Base64url with no plaintext leakage
+    assert.match(enc1, /^[A-Za-z0-9_-]+$/);
+    if (url.includes('example.com')) {
+      assert.equal(enc1.toLowerCase().includes('example'), false);
+      assert.equal(enc1.toLowerCase().includes('https'), false);
+    }
+    // Exact round-trip
+    assert.equal(codecA.decode(enc1), url);
+    // Wrong session key fails SIV integrity check and does not decode plaintext
+    assert.notEqual(codecB.decode(enc1), url);
+  }
+});
