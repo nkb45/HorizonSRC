@@ -210,7 +210,7 @@ export function ProxyViewport({
 
       {!activeTab.proxySrc ? (
         <div className="flex flex-1 flex-col items-start justify-center px-6 pb-20 sm:px-14 md:px-20">
-          <div className="flex w-full max-w-[468px] flex-col items-start">
+          <div className="relative flex w-full max-w-[468px] flex-col items-start">
             <h1 className="sr-only">Horizon Client</h1>
             <div
               className="relative aspect-[1160/147] w-[216px] overflow-hidden drop-shadow-[0_4px_22px_rgba(0,0,0,0.58)] sm:w-[279px]"
@@ -403,7 +403,11 @@ export function ProxyViewport({
             })()}
 
             {statusMessage && (
-              <p className="mt-3 pl-0.5 text-[11px] tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]">
+              <p
+                role="status"
+                aria-live="polite"
+                className="pointer-events-none absolute top-full left-0 mt-3 w-full pl-0.5 text-[11px] tracking-[0.02em] text-white/85 drop-shadow-[0_1px_8px_rgba(0,0,0,0.7)]"
+              >
                 {statusMessage}
               </p>
             )}

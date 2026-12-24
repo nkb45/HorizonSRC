@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddressToolbar } from './components/AddressToolbar';
 import { ProxyViewport } from './components/ProxyViewport';
+import { SideDrawer } from './components/SideDrawer';
 import { TabStrip } from './components/TabStrip';
 import { CRYPTO_BRIDGE_NAME, STATE_BRIDGE_NAME } from './core/bridgeTransport';
 import { useHorizonBrowser } from './core/browserEngine';
@@ -34,7 +35,18 @@ import {
   stopHeadlessEngine,
 } from './core/headlessClient';
 import type { VBrowserPlusHandle } from './components/VBrowserPlusViewport';
-import type { ProxyMode } from './core/types';
+import {
+  clearAllHistory,
+  deleteBookmarkById,
+  deleteHistoryById,
+  listBookmarks,
+  listHistory,
+  normalizeLibraryUrl,
+  recordHistoryEntry,
+  toggleBookmark,
+  updateLatestHistoryTitle,
+} from './core/libraryDb';
+import type { BookmarkItem, HistoryItem, ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
 import {
   createVBrowserPlusSession,
@@ -1281,6 +1293,78 @@ export default function App() {
     ? allWallpapers.find((item) => item.id === prevWallpaperId) ?? null
     : null;
 
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [libraryBookmarks, setLibraryBookmarks] = useState<BookmarkItem[]>([]);
+  const [libraryHistory, setLibraryHistory] = useState<HistoryItem[]>([]);
+  const lastRecordedUrlByTabRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([listBookmarks(), listHistory()]).then(([bms, hist]) => {
+      if (!active) return;
+      setLibraryBookmarks(bms);
+      setLibraryHistory(hist);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const normalized = normalizeLibraryUrl(activeTab.currentUrl);
+    if (!normalized) return;
+
+    const prevUrl = lastRecordedUrlByTabRef.current[activeTab.id];
+    if (prevUrl !== normalized) {
+      lastRecordedUrlByTabRef.current[activeTab.id] = normalized;
+      void recordHistoryEntry(normalized, activeTab.title, activeTab.id).then((items) => {
+        setLibraryHistory(items);
+      });
+      return;
+    }
+
+    if (activeTab.title && activeTab.title !== normalized) {
+      void updateLatestHistoryTitle(normalized, activeTab.title).then((items) => {
+        if (items) setLibraryHistory(items);
+      });
+    }
+  }, [activeTab.currentUrl, activeTab.id, activeTab.title]);
+
+  const normalizedActiveUrl = useMemo(
+    () => normalizeLibraryUrl(activeTab.currentUrl),
+    [activeTab.currentUrl]
+  );
+
+  const isActiveUrlBookmarked = useMemo(() => {
+    if (!normalizedActiveUrl) return false;
+    return libraryBookmarks.some((bm) => bm.url === normalizedActiveUrl);
+  }, [libraryBookmarks, normalizedActiveUrl]);
+
+  const handleToggleBookmark = useCallback(() => {
+    if (!normalizedActiveUrl) return;
+    void toggleBookmark(normalizedActiveUrl, activeTab.title).then(({ items }) => {
+      setLibraryBookmarks(items);
+    });
+  }, [activeTab.title, normalizedActiveUrl]);
+
+  const handleDeleteBookmark = useCallback((id: number) => {
+    void deleteBookmarkById(id).then((items) => {
+      setLibraryBookmarks(items);
+    });
+  }, []);
+
+  const handleDeleteHistory = useCallback((id: number) => {
+    void deleteHistoryById(id).then((items) => {
+      setLibraryHistory(items);
+    });
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    void clearAllHistory().then(() => {
+      setLibraryHistory([]);
+    });
+  }, []);
+
   return (
     <div className="relative isolate flex h-screen w-screen flex-col overflow-hidden bg-neutral-950 text-white">
       <div
@@ -1349,9 +1433,14 @@ export default function App() {
           isHome={isHome}
           cookieCount={activeCookieCount}
           canClearCookies={activeCanClearCookies}
+          isBookmarked={isActiveUrlBookmarked}
+          canBookmark={Boolean(normalizedActiveUrl)}
+          isDrawerOpen={isDrawerOpen}
           onModeChange={handleModeChange}
           onUrlInputChange={browser.setActiveUrlInput}
           onSubmitUrl={handleUserSubmit}
+          onToggleBookmark={handleToggleBookmark}
+          onToggleDrawer={() => setIsDrawerOpen((prev) => !prev)}
           onGoBack={handleGoBack}
           onGoForward={handleGoForward}
           onReload={handleReload}
@@ -1381,7 +1470,7 @@ export default function App() {
           vbrowserPlusConfig={vpConfig}
         />
 
-        <div className="flex flex-1 flex-col overflow-hidden">
+        <div className="relative flex flex-1 flex-col overflow-hidden">
           <ProxyViewport
             tabs={browser.tabs}
             activeTab={activeTab}
@@ -1425,6 +1514,16 @@ export default function App() {
             onVbpRequestTokenRefresh={handleVbpRequestTokenRefresh}
             onVbpCookiesCleared={() => setVpCookieCount(0)}
             onVbpError={handleVbpError}
+          />
+          <SideDrawer
+            isOpen={isDrawerOpen}
+            bookmarks={libraryBookmarks}
+            history={libraryHistory}
+            onClose={() => setIsDrawerOpen(false)}
+            onNavigate={(url) => handleUserSubmit(url)}
+            onDeleteBookmark={handleDeleteBookmark}
+            onDeleteHistory={handleDeleteHistory}
+            onClearHistory={handleClearHistory}
           />
         </div>
       </div>

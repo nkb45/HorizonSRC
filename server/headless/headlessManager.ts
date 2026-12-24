@@ -893,6 +893,12 @@ class HeadlessBrowserManager {
                   `Headless ${ENGINE_LABELS[engine]} stopped unexpectedly. Reload or open a new session.`
                 );
               }
+              for (const consumer of tab.domConsumers) {
+                consumer.onError(
+                  'CHROMIUM_CRASHED',
+                  `Headless ${ENGINE_LABELS[engine]} stopped unexpectedly. Reload or open a new session.`
+                );
+              }
             }
           }
         });
@@ -965,10 +971,16 @@ class HeadlessBrowserManager {
     for (const consumer of tab.screencastConsumers) {
       consumer.onState(snap, 0, session.blockHeavyMedia);
     }
+    for (const consumer of tab.domConsumers) {
+      consumer.onState(snap, 0, session.blockHeavyMedia);
+    }
   }
 
   private emitDiagnostic(session: HeadlessSession, tab: HeadlessTabHandle, entry: HeadlessDiagnosticEntry): void {
     for (const consumer of tab.screencastConsumers) {
+      consumer.onDiagnostic(entry);
+    }
+    for (const consumer of tab.domConsumers) {
       consumer.onDiagnostic(entry);
     }
   }

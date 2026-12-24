@@ -1,9 +1,10 @@
 import {
   ArrowLeft,
   ArrowRight,
-  CornerDownLeft,
   Home,
+  List,
   RotateCw,
+  Star,
 } from 'lucide-react';
 import type { FormEvent } from 'react';
 import {
@@ -29,9 +30,14 @@ interface AddressToolbarProps {
   isHome?: boolean;
   cookieCount: number;
   canClearCookies: boolean;
+  isBookmarked?: boolean;
+  canBookmark?: boolean;
+  isDrawerOpen?: boolean;
   onModeChange: (mode: ProxyMode) => void;
   onUrlInputChange: (value: string) => void;
   onSubmitUrl: (rawUrl: string, overrideMode?: ProxyMode) => void;
+  onToggleBookmark?: () => void;
+  onToggleDrawer?: () => void;
   onGoBack: () => void;
   onGoForward: () => void;
   onReload: () => void;
@@ -70,9 +76,14 @@ export function AddressToolbar({
   isHome = false,
   cookieCount,
   canClearCookies,
+  isBookmarked = false,
+  canBookmark = false,
+  isDrawerOpen = false,
   onModeChange,
   onUrlInputChange,
   onSubmitUrl,
+  onToggleBookmark,
+  onToggleDrawer,
   onGoBack,
   onGoForward,
   onReload,
@@ -204,15 +215,36 @@ export function AddressToolbar({
         />
 
         <button
-          type="submit"
-          disabled={!isReady}
-          aria-label="Go"
-          title="Go"
-          className="flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/60 hover:bg-white/12 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30"
+          type="button"
+          disabled={!canBookmark || !onToggleBookmark}
+          onClick={onToggleBookmark}
+          aria-label={isBookmarked ? 'Remove bookmark' : 'Add bookmark'}
+          aria-pressed={isBookmarked}
+          title={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+          className={`flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] hover:bg-white/12 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30 ${
+            isBookmarked ? 'text-amber-300 hover:text-amber-200' : 'text-white/60 hover:text-white'
+          }`}
         >
-          <CornerDownLeft className="h-[11px] w-[11px]" />
+          <Star className={`h-[11px] w-[11px] ${isBookmarked ? 'fill-current' : ''}`} />
         </button>
       </form>
+
+      {onToggleDrawer && (
+        <button
+          type="button"
+          onClick={onToggleDrawer}
+          aria-expanded={isDrawerOpen}
+          aria-label="Bookmarks and history"
+          title="Bookmarks & history"
+          className={`relative flex h-[23px] w-[22px] sm:w-[25px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+            isDrawerOpen
+              ? 'bg-white/[0.16] text-white'
+              : 'text-white/70 hover:bg-white/[0.10] hover:text-white'
+          }`}
+        >
+          <List className="h-3 w-3" />
+        </button>
+      )}
 
       <SettingsPopover
         mode={mode}

@@ -125,6 +125,10 @@ export function HeadlessDomViewport({
   onNavStartRef.current = onNavStart;
   const canSwitchToScreenshotRef = useRef(canSwitchToScreenshot);
   canSwitchToScreenshotRef.current = canSwitchToScreenshot;
+  const blockHeavyMediaRef = useRef(blockHeavyMedia);
+  blockHeavyMediaRef.current = blockHeavyMedia;
+  const lastTabSnapRef = useRef<HeadlessTabSnapshot | null>(null);
+  const navFallbackTimerRef = useRef<number | null>(null);
 
   const sendCommand = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -347,6 +351,19 @@ export function HeadlessDomViewport({
             const href = (anchor.getAttribute('href') || '').trim();
             if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) {
               onNavStartRef.current?.();
+              if (navFallbackTimerRef.current !== null) {
+                window.clearTimeout(navFallbackTimerRef.current);
+              }
+              navFallbackTimerRef.current = window.setTimeout(() => {
+                navFallbackTimerRef.current = null;
+                if (lastTabSnapRef.current) {
+                  onStateUpdateRef.current(
+                    { ...lastTabSnapRef.current, isLoading: false },
+                    0,
+                    blockHeavyMediaRef.current
+                  );
+                }
+              }, 8000);
             }
           }
 
@@ -846,6 +863,11 @@ export function HeadlessDomViewport({
           return;
         }
         if (msg.type === 'state') {
+          if (navFallbackTimerRef.current !== null) {
+            window.clearTimeout(navFallbackTimerRef.current);
+            navFallbackTimerRef.current = null;
+          }
+          lastTabSnapRef.current = msg.tab;
           onStateUpdateRef.current(msg.tab, msg.cookieCount, msg.blockHeavyMedia);
           return;
         }
@@ -879,6 +901,10 @@ export function HeadlessDomViewport({
       if (scrollTimerRef.current !== null) {
         window.clearTimeout(scrollTimerRef.current);
         scrollTimerRef.current = null;
+      }
+      if (navFallbackTimerRef.current !== null) {
+        window.clearTimeout(navFallbackTimerRef.current);
+        navFallbackTimerRef.current = null;
       }
       for (const t of inputTimersRef.current.values()) {
         window.clearTimeout(t);

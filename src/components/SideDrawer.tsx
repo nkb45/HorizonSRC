@@ -1,77 +1,186 @@
-import { Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { Clock, Search, Star, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import type { BookmarkItem, HistoryItem } from '../core/types';
 
 interface SideDrawerProps {
   isOpen: boolean;
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
+  onClose: () => void;
   onNavigate: (url: string) => void;
   onDeleteBookmark: (id: number) => void;
   onDeleteHistory: (id: number) => void;
   onClearHistory: () => void;
 }
 
+function formatVisitedAt(ts: number): string {
+  try {
+    const date = new Date(ts);
+    const now = new Date();
+    const isToday =
+      date.getFullYear() === now.getFullYear() &&
+      date.getMonth() === now.getMonth() &&
+      date.getDate() === now.getDate();
+    if (isToday) {
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    return date.toLocaleDateString([], { month: 'numeric', day: 'numeric' });
+  } catch {
+    return '';
+  }
+}
+
+function getDisplayHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function SideDrawer({
   isOpen,
   bookmarks,
   history,
+  onClose,
   onNavigate,
   onDeleteBookmark,
   onDeleteHistory,
   onClearHistory,
 }: SideDrawerProps) {
   const [section, setSection] = useState<'bookmarks' | 'history'>('bookmarks');
+  const [query, setQuery] = useState('');
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+
+  const filteredBookmarks = useMemo(() => {
+    if (!normalizedQuery) return bookmarks;
+    return bookmarks.filter(
+      (item) =>
+        item.title.toLowerCase().includes(normalizedQuery) ||
+        item.url.toLowerCase().includes(normalizedQuery)
+    );
+  }, [bookmarks, normalizedQuery]);
+
+  const filteredHistory = useMemo(() => {
+    if (!normalizedQuery) return history;
+    return history.filter(
+      (item) =>
+        item.title.toLowerCase().includes(normalizedQuery) ||
+        item.url.toLowerCase().includes(normalizedQuery)
+    );
+  }, [history, normalizedQuery]);
 
   return (
     <aside
       aria-label="Bookmarks and history"
-      className="flex max-h-[45vh] w-full shrink-0 flex-col border-t border-white/[0.18] bg-white/[0.08] shadow-[-8px_0_32px_rgba(0,0,0,0.22)] backdrop-blur-2xl backdrop-saturate-150 md:max-h-none md:w-72 md:border-t-0 md:border-l"
+      aria-hidden={!isOpen}
+      className={`absolute inset-y-0 right-0 z-30 flex w-[min(85vw,264px)] flex-col border-l border-white/[0.14] bg-neutral-950/82 text-white shadow-[-14px_0_40px_rgba(0,0,0,0.48),inset_1px_0_0_rgba(255,255,255,0.08)] backdrop-blur-2xl backdrop-saturate-150 transition-[transform,opacity,visibility] duration-260 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none md:w-64 ${
+        isOpen
+          ? 'visible translate-x-0 opacity-100'
+          : 'invisible pointer-events-none translate-x-full opacity-95'
+      }`}
     >
-      <div className="flex h-10 shrink-0 items-center gap-4 border-b border-white/[0.14] px-4">
-        <button
-          type="button"
-          onClick={() => setSection('bookmarks')}
-          className={`flex h-full shrink-0 cursor-pointer items-center gap-1.5 border-b text-xs whitespace-nowrap focus-visible:outline-none ${
-            section === 'bookmarks'
-              ? 'border-white font-medium text-white'
-              : 'border-transparent text-white/55 hover:text-white'
-          }`}
-        >
-          <span>Bookmarks</span>
-          <span className="font-mono text-[11px] tabular-nums text-white/50">
-            {bookmarks.length}
-          </span>
-        </button>
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/[0.12] px-3">
+        <div className="flex h-full items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setSection('bookmarks')}
+            className={`flex h-full shrink-0 cursor-pointer items-center gap-1 border-b text-[11px] whitespace-nowrap focus-visible:outline-none ${
+              section === 'bookmarks'
+                ? 'border-white font-medium text-white'
+                : 'border-transparent text-white/55 hover:text-white'
+            }`}
+          >
+            <Star className="h-3 w-3" aria-hidden="true" />
+            <span>Bookmarks</span>
+            <span className="font-mono text-[10px] tabular-nums text-white/45">
+              {bookmarks.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSection('history')}
+            className={`flex h-full shrink-0 cursor-pointer items-center gap-1 border-b text-[11px] whitespace-nowrap focus-visible:outline-none ${
+              section === 'history'
+                ? 'border-white font-medium text-white'
+                : 'border-transparent text-white/55 hover:text-white'
+            }`}
+          >
+            <Clock className="h-3 w-3" aria-hidden="true" />
+            <span>History</span>
+            <span className="font-mono text-[10px] tabular-nums text-white/45">
+              {history.length}
+            </span>
+          </button>
+        </div>
 
         <button
           type="button"
-          onClick={() => setSection('history')}
-          className={`flex h-full shrink-0 cursor-pointer items-center gap-1.5 border-b text-xs whitespace-nowrap focus-visible:outline-none ${
-            section === 'history'
-              ? 'border-white font-medium text-white'
-              : 'border-transparent text-white/55 hover:text-white'
-          }`}
+          onClick={onClose}
+          aria-label="Close sidebar"
+          className="flex h-5.5 w-5.5 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-white/55 hover:bg-white/12 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
         >
-          <span>History</span>
-          <span className="font-mono text-[11px] tabular-nums text-white/50">
-            {history.length}
-          </span>
+          <X className="h-3 w-3" />
         </button>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-2.5 py-2">
+        <div className="flex h-6.5 flex-1 items-center gap-1.5 rounded-[4px] border border-white/[0.10] bg-white/[0.05] px-2 focus-within:border-white/30">
+          <Search className="h-3 w-3 shrink-0 text-white/40" aria-hidden="true" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={section === 'bookmarks' ? 'Filter bookmarks...' : 'Filter history...'}
+            className="h-full min-w-0 flex-1 bg-transparent text-[11px] text-white placeholder:text-white/40 focus:outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              aria-label="Clear filter"
+              className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center text-white/45 hover:text-white"
+            >
+              <X className="h-2.5 w-2.5" />
+            </button>
+          )}
+        </div>
+        {section === 'history' && history.length > 0 && (
+          <button
+            type="button"
+            onClick={onClearHistory}
+            className="shrink-0 cursor-pointer rounded-[3px] px-1.5 py-1 text-[10px] font-medium text-white/55 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+          >
+            Clear
+          </button>
+        )}
       </div>
 
       {section === 'bookmarks' ? (
         <div className="flex-1 overflow-y-auto">
-          {bookmarks.length === 0 ? (
-            <p className="px-4 py-8 text-center text-xs text-white/50">Empty</p>
+          {filteredBookmarks.length === 0 ? (
+            <p className="px-4 py-8 text-center text-[11px] text-white/45">
+              {normalizedQuery ? 'No matches' : 'No bookmarks yet'}
+            </p>
           ) : (
-            <ul className="divide-y divide-white/8">
-              {bookmarks.map((bm) => (
+            <ul className="divide-y divide-white/[0.06]">
+              {filteredBookmarks.map((bm) => (
                 <li
                   key={bm.id}
-                  className="group flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-white/6"
+                  className="group flex items-center justify-between gap-2 px-3 py-2 hover:bg-white/[0.06]"
                 >
                   <button
                     type="button"
@@ -79,16 +188,20 @@ export function SideDrawer({
                     className="min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
                     title={bm.url}
                   >
-                    <div className="truncate text-[13px] text-white/95">{bm.title}</div>
-                    <div className="truncate font-mono text-[11px] text-white/50">{bm.url}</div>
+                    <div className="truncate text-[11.5px] font-medium text-white/92">
+                      {bm.title}
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-white/45">
+                      {getDisplayHost(bm.url)}
+                    </div>
                   </button>
                   <button
                     type="button"
                     onClick={() => onDeleteBookmark(bm.id)}
                     aria-label={`Delete bookmark ${bm.title}`}
-                    className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded text-white/45 opacity-70 hover:bg-white/12 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+                    className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-white/40 opacity-60 hover:bg-white/12 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3 w-3" />
                   </button>
                 </li>
               ))}
@@ -96,54 +209,45 @@ export function SideDrawer({
           )}
         </div>
       ) : (
-        <div className="flex flex-1 flex-col overflow-hidden">
-          {history.length > 0 && (
-            <div className="flex shrink-0 justify-end border-b border-white/8 px-4 py-1.5">
-              <button
-                type="button"
-                onClick={onClearHistory}
-                className="cursor-pointer text-[11px] text-white/55 underline-offset-2 hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
-              >
-                Clear
-              </button>
-            </div>
-          )}
-          <div className="flex-1 overflow-y-auto">
-            {history.length === 0 ? (
-              <p className="px-4 py-8 text-center text-xs text-white/50">Empty</p>
-            ) : (
-              <ul className="divide-y divide-white/8">
-                {history.map((item) => (
-                  <li
-                    key={item.id}
-                    className="group flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-white/6"
+        <div className="flex-1 overflow-y-auto">
+          {filteredHistory.length === 0 ? (
+            <p className="px-4 py-8 text-center text-[11px] text-white/45">
+              {normalizedQuery ? 'No matches' : 'No history yet'}
+            </p>
+          ) : (
+            <ul className="divide-y divide-white/[0.06]">
+              {filteredHistory.map((item) => (
+                <li
+                  key={item.id}
+                  className="group flex items-center justify-between gap-2 px-3 py-2 hover:bg-white/[0.06]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(item.url)}
+                    className="min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
+                    title={item.url}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onNavigate(item.url)}
-                      className="min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none"
-                      title={item.url}
-                    >
-                      <div className="truncate text-[13px] text-white/95">{item.title}</div>
-                      <div className="flex items-center gap-1.5 truncate font-mono text-[11px] text-white/50">
-                        <span className="shrink-0 tabular-nums">{item.statusCode}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{item.url}</span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteHistory(item.id)}
-                      aria-label={`Delete history ${item.title}`}
-                      className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded text-white/45 opacity-70 hover:bg-white/12 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+                    <div className="truncate text-[11.5px] font-medium text-white/92">
+                      {item.title}
+                    </div>
+                    <div className="flex items-center gap-1.5 truncate font-mono text-[10px] text-white/45">
+                      <span className="shrink-0 tabular-nums">{formatVisitedAt(item.visitedAt)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">{getDisplayHost(item.url)}</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteHistory(item.id)}
+                    aria-label={`Delete history ${item.title}`}
+                    className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-white/40 opacity-60 hover:bg-white/12 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
     </aside>
