@@ -650,3 +650,93 @@ test('VBrowser+ ChaCha20-SIV URL codec encrypts URLs deterministically, stays UR
     assert.notEqual(codecB.decode(enc1), url);
   }
 });
+
+test('host.js parses cleanly and encrypts Scramjet $io/$rfs query params while restoring them before parseRequest', async () => {
+  const vm = await import('node:vm');
+  const appConfig = {
+    ...loadConfig(),
+    vbrowserPlusEnabled: true,
+    vbrowserPlusAllowSameOrigin: true,
+  };
+  const tokenManager = new WispTokenManager({ secret: 'hostjs-test-secret', ttlMs: 60_000 });
+  const proxyApp = createScramjetProxyApp(appConfig, tokenManager);
+  const { server, port } = await startHttpServer(proxyApp);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/vbrowser-plus/host.js`);
+    assert.equal(res.status, 200);
+    const hostJs = await res.text();
+    // Must parse cleanly with zero syntax errors
+    new vm.Script(hostJs, { filename: 'host.js' });
+
+    const codecStart = hostJs.indexOf('const sessionCodec = {');
+    const codecEnd = hostJs.indexOf('activeSessionCodec = sessionCodec;', codecStart);
+    assert.ok(codecStart !== -1 && codecEnd !== -1, 'Expected embedded session codec in host.js');
+    const codecBlock = hostJs.slice(codecStart, codecEnd);
+    const helpersSrc = hostJs.slice(
+      hostJs.indexOf('const SCRAMJET_PLAINTEXT_PARAM_RE'),
+      hostJs.indexOf('function postToParent')
+    );
+
+    const sandbox = {
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      Uint32Array,
+      btoa,
+      atob,
+      parseInt,
+      String,
+      RegExp,
+      decodeURIComponent,
+      encodeURIComponent,
+    };
+    const api = vm.runInNewContext(
+      `(() => {
+        ${codecBlock}
+        ${helpersSrc}
+        return { codec: sessionCodec, encryptScramjetSensitiveParamsInUrl, decryptScramjetSensitiveParamsInRequestUrl, maskScramjetParamsInText };
+      })()`,
+      sandbox
+    ) as {
+      codec: { encode: (s: string) => string; decode: (s: string) => string };
+      encryptScramjetSensitiveParamsInUrl: (u: string, enc: (s: string) => string) => string;
+      decryptScramjetSensitiveParamsInRequestUrl: (u: URL, dec: (s: string) => string) => URL;
+      maskScramjetParamsInText: (t: string, enc: (s: string) => string) => { text: string; changed: boolean };
+    };
+
+    const rawRedirect =
+      '/~/sj/abc/ENC?%24rfs=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D123&%24io=https%3A%2F%2Fwww.youtube.com&%24rfp=origin#HASH';
+    const maskedRedirect = api.encryptScramjetSensitiveParamsInUrl(rawRedirect, api.codec.encode);
+    assert.equal(maskedRedirect.toLowerCase().includes('youtube.com'), false);
+    assert.equal(maskedRedirect.includes('%24eio='), true);
+    assert.equal(maskedRedirect.includes('%24erfs='), true);
+    assert.equal(maskedRedirect.endsWith('#HASH'), true);
+
+    const restored = api.decryptScramjetSensitiveParamsInRequestUrl(
+      new URL(`http://127.0.0.1:3001${maskedRedirect}`),
+      api.codec.decode
+    );
+    assert.equal(restored.searchParams.get('$io'), 'https://www.youtube.com');
+    assert.equal(restored.searchParams.get('$rfs'), 'https://www.youtube.com/watch?v=123');
+    assert.equal(restored.searchParams.has('$eio'), false);
+    assert.equal(restored.searchParams.has('$erfs'), false);
+    assert.equal(restored.searchParams.get('$rfp'), 'origin');
+
+    // HTML &amp;, JSON \u0026, and literal $io should all be encrypted; non-URL values left alone
+    const html =
+      '<a href="/~/sj/abc/ENC?%24rfp=origin&amp;%24io=https%3A%2F%2Fwww.youtube.com">go</a>' +
+      '{"u":"/~/sj/abc/ENC?%24rfp=origin\\u0026%24io=https%3A%2F%2Fwww.youtube.com"}' +
+      '?$io=123';
+    const maskedHtml = api.maskScramjetParamsInText(html, api.codec.encode);
+    assert.equal(maskedHtml.changed, true);
+    assert.equal(maskedHtml.text.toLowerCase().includes('youtube.com'), false);
+    assert.equal(maskedHtml.text.includes('?$io=123'), true);
+    assert.equal(maskedHtml.text.includes('&amp;%24eio='), true);
+    assert.equal(maskedHtml.text.includes('\\u0026%24eio='), true);
+  } finally {
+    await closeHttpServer(server);
+  }
+});

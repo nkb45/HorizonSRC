@@ -71,6 +71,9 @@ const HOST_CSS = `html, body {
 }
 `;
 
+const SCRAMJET_PLAINTEXT_PARAM_PATTERN =
+  /((?:[?&](?:amp;)?|\\u0026))(\$|%24)(io|rfs)=([^&"'`<>\\\s#)]+)/gi.source;
+
 const HOST_JS = `const bootEl = document.getElementById('vbp-boot');
 const boot = bootEl ? JSON.parse(bootEl.textContent || '{}') : {};
 const EXPECTED_MAIN_ORIGIN = typeof boot.mainOrigin === 'string' ? boot.mainOrigin : '';
@@ -78,11 +81,183 @@ const EXPECTED_MAIN_ORIGIN = typeof boot.mainOrigin === 'string' ? boot.mainOrig
 const stageEl = document.getElementById('vbp-stage');
 let controller = null;
 let transport = null;
+let activeSessionCodec = null;
 let initPromise = null;
 let activeTabId = null;
 let lastHistoryPushTabId = null;
 let refreshTimerId = null;
 const framesByTab = new Map();
+
+const SCRAMJET_PLAINTEXT_PARAM_RE = new RegExp(
+  ${JSON.stringify(SCRAMJET_PLAINTEXT_PARAM_PATTERN)},
+  'gi'
+);
+
+function isHttpUrlLike(value) {
+  if (typeof value !== 'string') return false;
+  const lower = value.toLowerCase();
+  return lower.startsWith('http://') || lower.startsWith('https://');
+}
+
+function encryptScramjetSensitiveParamsInUrl(rawUrl, codecEncode) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !codecEncode) return rawUrl;
+  if (
+    !rawUrl.includes('$io=') &&
+    !rawUrl.includes('%24io=') &&
+    !rawUrl.includes('$rfs=') &&
+    !rawUrl.includes('%24rfs=')
+  ) {
+    return rawUrl;
+  }
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx === -1) return rawUrl;
+  const hIdx = rawUrl.indexOf('#', qIdx);
+  const before = rawUrl.slice(0, qIdx);
+  const search = hIdx === -1 ? rawUrl.slice(qIdx + 1) : rawUrl.slice(qIdx + 1, hIdx);
+  const hash = hIdx === -1 ? '' : rawUrl.slice(hIdx);
+  const params = new URLSearchParams(search);
+  let changed = false;
+  if (params.has('$io')) {
+    const val = params.get('$io') || '';
+    if (isHttpUrlLike(val)) {
+      params.delete('$io');
+      params.set('$eio', codecEncode(val));
+      changed = true;
+    }
+  }
+  if (params.has('$rfs')) {
+    const val = params.get('$rfs') || '';
+    if (isHttpUrlLike(val)) {
+      params.delete('$rfs');
+      params.set('$erfs', codecEncode(val));
+      changed = true;
+    }
+  }
+  if (!changed) return rawUrl;
+  const nextSearch = params.toString();
+  return before + (nextSearch ? '?' + nextSearch : '') + hash;
+}
+
+function decryptScramjetSensitiveParamsInRequestUrl(rawUrlObj, codecDecode) {
+  if (!rawUrlObj || !codecDecode) return rawUrlObj;
+  const hasEio = rawUrlObj.searchParams.has('$eio');
+  const hasErfs = rawUrlObj.searchParams.has('$erfs');
+  if (!hasEio && !hasErfs) return rawUrlObj;
+  const nextUrl = new URL(rawUrlObj.href);
+  if (hasEio) {
+    const enc = nextUrl.searchParams.get('$eio') || '';
+    nextUrl.searchParams.delete('$eio');
+    if (enc) {
+      const dec = codecDecode(enc);
+      if (dec && dec !== enc && isHttpUrlLike(dec)) {
+        nextUrl.searchParams.set('$io', dec);
+      }
+    }
+  }
+  if (hasErfs) {
+    const enc = nextUrl.searchParams.get('$erfs') || '';
+    nextUrl.searchParams.delete('$erfs');
+    if (enc) {
+      const dec = codecDecode(enc);
+      if (dec && dec !== enc && isHttpUrlLike(dec)) {
+        nextUrl.searchParams.set('$rfs', dec);
+      }
+    }
+  }
+  return nextUrl;
+}
+
+function maskScramjetParamsInText(text, codecEncode) {
+  if (!text || typeof text !== 'string' || !codecEncode) return { text, changed: false };
+  if (!text.includes('io=') && !text.includes('rfs=')) {
+    return { text, changed: false };
+  }
+  let changed = false;
+  const next = text.replace(
+    SCRAMJET_PLAINTEXT_PARAM_RE,
+    (match, sep, dollarPrefix, paramName, rawVal) => {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(rawVal);
+      } catch {
+        return match;
+      }
+      if (!isHttpUrlLike(decoded)) return match;
+      changed = true;
+      return sep + dollarPrefix + 'e' + paramName.toLowerCase() + '=' + codecEncode(decoded);
+    }
+  );
+  return { text: next, changed };
+}
+
+function isRewriteableTextMime(contentType) {
+  const ct = (contentType || '').toLowerCase();
+  return (
+    ct.includes('text/html') ||
+    ct.includes('text/css') ||
+    ct.includes('javascript') ||
+    ct.includes('ecmascript') ||
+    ct.includes('application/xhtml+xml')
+  );
+}
+
+function wrapFrameFetchHandler(frame) {
+  const fh = frame && frame.fetchHandler;
+  if (!fh || typeof fh.handleFetch !== 'function' || fh.__horizonWrappedHandleFetch) return;
+  const origHandleFetch = fh.handleFetch.bind(fh);
+  fh.__horizonWrappedHandleFetch = true;
+
+  fh.handleFetch = async (request) => {
+    const codec = activeSessionCodec;
+    let nextRequest = request;
+    if (codec && request && request.rawUrl) {
+      const decryptedUrl = decryptScramjetSensitiveParamsInRequestUrl(request.rawUrl, codec.decode);
+      if (decryptedUrl !== request.rawUrl) {
+        nextRequest = { ...request, rawUrl: decryptedUrl };
+      }
+    }
+
+    const res = await origHandleFetch(nextRequest);
+    if (!codec || !res || !res.headers) return res;
+
+    const location = res.headers.get('location');
+    if (location) {
+      const maskedLoc = encryptScramjetSensitiveParamsInUrl(location, codec.encode);
+      if (maskedLoc !== location) {
+        res.headers.set('location', maskedLoc);
+      }
+    }
+
+    const linkHeader = res.headers.get('link');
+    if (linkHeader && (linkHeader.includes('io=') || linkHeader.includes('rfs='))) {
+      const maskedLink = maskScramjetParamsInText(linkHeader, codec.encode);
+      if (maskedLink.changed) {
+        res.headers.set('link', maskedLink.text);
+      }
+    }
+
+    if (res.body && isRewriteableTextMime(res.headers.get('content-type'))) {
+      if (typeof res.body === 'string') {
+        const masked = maskScramjetParamsInText(res.body, codec.encode);
+        if (masked.changed) {
+          res.body = masked.text;
+          res.headers.delete('content-length');
+        }
+      } else if (res.body instanceof Uint8Array || res.body instanceof ArrayBuffer) {
+        const bytes = res.body instanceof Uint8Array ? res.body : new Uint8Array(res.body);
+        const decoded = new TextDecoder().decode(bytes);
+        const masked = maskScramjetParamsInText(decoded, codec.encode);
+        if (masked.changed) {
+          const encodedBytes = new TextEncoder().encode(masked.text);
+          res.body = res.body instanceof ArrayBuffer ? encodedBytes.buffer : encodedBytes;
+          res.headers.delete('content-length');
+        }
+      }
+    }
+
+    return res;
+  };
+}
 
 function postToParent(payload) {
   if (!EXPECTED_MAIN_ORIGIN || window.parent === window) return;
@@ -184,6 +359,7 @@ async function ensureInitialized(wispUrl, expiresAt) {
       encode: __VBP_CODEC_ENCODE__,
       decode: __VBP_CODEC_DECODE__,
     };
+    activeSessionCodec = sessionCodec;
 
     controller = new globalThis.$scramjetController.Controller({
       serviceworker: activeSw,
@@ -264,12 +440,26 @@ function ensureFrameForTab(tabId) {
   stageEl.appendChild(iframe);
 
   const frame = controller.createFrame(iframe);
+  wrapFrameFetchHandler(frame);
   const plugin = new globalThis.$scramjet.Plugin('horizon-vbp-' + frame.id);
 
   plugin.tap(frame.hooks.init.post, (ctx) => {
-    if (!ctx || !ctx.isTopLevel) return;
+    if (!ctx) return;
     const win = ctx.window;
     const client = ctx.client;
+
+    if (client && typeof client.rewriteUrl === 'function' && !client.__horizonWrappedRewriteUrl) {
+      const origRewriteUrl = client.rewriteUrl.bind(client);
+      client.__horizonWrappedRewriteUrl = true;
+      client.rewriteUrl = function (url, options) {
+        const rewritten = origRewriteUrl(url, options);
+        return activeSessionCodec
+          ? encryptScramjetSensitiveParamsInUrl(rewritten, activeSessionCodec.encode)
+          : rewritten;
+      };
+    }
+
+    if (!ctx.isTopLevel) return;
 
     const emitState = (pushHistory) => {
       let currentUrl = '';
