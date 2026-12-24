@@ -116,6 +116,24 @@ test('WispTokenManager enforces signature, expiry, origin binding, and usage lim
   // Tampered token must fail
   const tampered = `${fresh.slice(0, -4)}AAAA`;
   assert.equal(manager.verifyToken(tampered, PROXY_ORIGIN, { now, consumeUse: false }).valid, false);
+
+  // Token must be AES-256-GCM encrypted (opaque URL-safe blob, no plaintext JSON/origin, random IV)
+  const fresh2 = manager.mintToken(PROXY_ORIGIN, now).token;
+  assert.notEqual(fresh, fresh2);
+  assert.match(fresh, /^[A-Za-z0-9_-]+$/);
+  const rawDecoded = Buffer.from(fresh, 'base64url').toString('utf8');
+  assert.equal(rawDecoded.includes(PROXY_ORIGIN), false);
+  assert.equal(rawDecoded.includes('"jti"'), false);
+  assert.equal(rawDecoded.includes('"origin"'), false);
+
+  // Frame token must also be encrypted and strictly separated from Wisp tokens
+  const { frameToken } = manager.mintFrameToken(MAIN_ORIGIN, now);
+  assert.match(frameToken, /^[A-Za-z0-9_-]+$/);
+  assert.equal(Buffer.from(frameToken, 'base64url').toString('utf8').includes(MAIN_ORIGIN), false);
+  assert.equal(manager.verifyFrameToken(frameToken, { now: now + 100 }).payload?.origin, MAIN_ORIGIN);
+  assert.equal(manager.verifyFrameToken(fresh, { now }).valid, false);
+  assert.equal(manager.verifyToken(frameToken, MAIN_ORIGIN, { now, consumeUse: false }).valid, false);
+  assert.equal(manager.verifyFrameToken(`${frameToken.slice(0, -4)}AAAA`, { now }).valid, false);
 });
 
 test('Wisp gateway rejects unauthorized upgrades, enforces Origin and token, and enforces connection & rate limits', async () => {
@@ -393,12 +411,12 @@ test('Separate proxy origin serves Scramjet/Controller/SW/libcurl, rejects untru
     true
   );
 
-  // 1. Test proxy-origin Express app directly
-  const proxyApp = createScramjetProxyApp(appConfig);
+  // 1. Shared token manager for proxy-origin Express app and main-origin API router
+  const tokenManager = new WispTokenManager({ secret: 'api-test-secret', ttlMs: 60_000 });
+  const proxyApp = createScramjetProxyApp(appConfig, tokenManager);
   const { server: proxyServer, port: proxyPort } = await startHttpServer(proxyApp);
 
   // 2. Test main-origin VBrowser+ API router
-  const tokenManager = new WispTokenManager({ secret: 'api-test-secret', ttlMs: 60_000 });
   const mainApiApp = express();
   mainApiApp.use('/', createVBrowserPlusRouter({ appConfig, tokenManager }));
   const { server: mainServer, port: mainPort } = await startHttpServer(mainApiApp);
@@ -453,6 +471,24 @@ test('Separate proxy origin serves Scramjet/Controller/SW/libcurl, rejects untru
     });
     assert.equal(crossOriginSessionRes.status, 403);
 
+    // Frame allows encrypted ctx token for configured MAIN_ORIGIN and rejects tampered/evil ctx
+    const { frameToken: validFrameToken } = tokenManager.mintFrameToken(MAIN_ORIGIN);
+    const okCtxFrameRes = await fetch(
+      `http://127.0.0.1:${proxyPort}/vbrowser-plus/frame?ctx=${encodeURIComponent(validFrameToken)}`
+    );
+    assert.equal(okCtxFrameRes.status, 200);
+    assert.match(okCtxFrameRes.headers.get('content-security-policy') || '', new RegExp(`frame-ancestors ${MAIN_ORIGIN}`));
+
+    const evilCtxFrameRes = await fetch(
+      `http://127.0.0.1:${proxyPort}/vbrowser-plus/frame?ctx=${encodeURIComponent(tokenManager.mintFrameToken('https://evil.example').frameToken)}`
+    );
+    assert.equal(evilCtxFrameRes.status, 403);
+
+    const badCtxFrameRes = await fetch(
+      `http://127.0.0.1:${proxyPort}/vbrowser-plus/frame?ctx=not-a-valid-token`
+    );
+    assert.equal(badCtxFrameRes.status, 403);
+
     // Main API succeeds from main origin
     const sameOriginSessionRes = await fetch(`http://127.0.0.1:${mainPort}/api/vbrowser-plus/session`, {
       method: 'POST',
@@ -465,13 +501,16 @@ test('Separate proxy origin serves Scramjet/Controller/SW/libcurl, rejects untru
     const sessionJson = (await sameOriginSessionRes.json()) as {
       ok: boolean;
       token: string;
+      frameToken: string;
       wispUrl: string;
       proxyOrigin: string;
     };
     assert.equal(sessionJson.ok, true);
     assert.equal(sessionJson.proxyOrigin, PROXY_ORIGIN);
+    assert.ok(sessionJson.frameToken && !sessionJson.frameToken.includes('.'));
     assert.ok(sessionJson.wispUrl.endsWith('/'));
     assert.ok(tokenManager.verifyToken(sessionJson.token, PROXY_ORIGIN, { consumeUse: false }).valid);
+    assert.ok(tokenManager.verifyFrameToken(sessionJson.frameToken).valid);
   } finally {
     await closeHttpServer(proxyServer);
     await closeHttpServer(mainServer);
@@ -496,7 +535,7 @@ test('Explicit opt-in same-origin mode serves runtime routes alongside main API 
   const { createScramjetRuntimeRouter } = await import('../vbrowserPlus/scramjetProxyApp.ts');
   const app = express();
   app.use('/', createVBrowserPlusRouter({ appConfig: sameOriginAppConfig, tokenManager }));
-  app.use('/', createScramjetRuntimeRouter(sameOriginAppConfig));
+  app.use('/', createScramjetRuntimeRouter(sameOriginAppConfig, tokenManager));
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });

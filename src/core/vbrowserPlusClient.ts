@@ -10,6 +10,7 @@ export interface VBrowserPlusConfig {
 
 export interface VBrowserPlusSession {
   token: string;
+  frameToken: string;
   expiresAt: number;
   ttlMs: number;
   wispUrl: string;
@@ -54,12 +55,20 @@ export async function createVBrowserPlusSession(): Promise<VBrowserPlusSession> 
     | (Partial<VBrowserPlusSession> & { ok?: boolean; error?: string })
     | null;
 
-  if (!res.ok || !data?.ok || !data.token || !data.wispUrl || !data.proxyOrigin) {
+  if (
+    !res.ok ||
+    !data?.ok ||
+    !data.token ||
+    !data.frameToken ||
+    !data.wispUrl ||
+    !data.proxyOrigin
+  ) {
     throw new Error(data?.error || `VBrowser+ session failed (${res.status}).`);
   }
 
   return {
     token: data.token,
+    frameToken: data.frameToken,
     expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 180_000,
     ttlMs: typeof data.ttlMs === 'number' ? data.ttlMs : 180_000,
     wispUrl: data.wispUrl,

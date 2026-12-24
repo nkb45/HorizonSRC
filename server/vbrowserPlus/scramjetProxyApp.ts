@@ -10,6 +10,7 @@ import {
   buildSelfContainedCodecFunctionsSource,
   generateSessionCodecKeyHex,
 } from './urlCodec.ts';
+import type { WispTokenManager } from './wispAuth.ts';
 
 const require = createRequire(import.meta.url);
 const libcurlEntry = require.resolve('@mercuryworkshop/libcurl-transport');
@@ -561,7 +562,10 @@ function applyScramjetSecurityHeaders(
   next();
 }
 
-export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig): express.Router {
+export function createScramjetRuntimeRouter(
+  appConfig: AppConfig = defaultConfig,
+  tokenManager?: WispTokenManager
+): express.Router {
   const router = express.Router();
   if (!appConfig.vbrowserPlusEnabled) {
     return router;
@@ -613,8 +617,33 @@ export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig
   });
 
   router.get('/vbrowser-plus/frame', withHeaders, (req, res) => {
-    const requestedMainOrigin =
+    const encryptedCtx = typeof req.query.ctx === 'string' ? req.query.ctx.trim() : null;
+    let requestedMainOrigin: string | null =
       typeof req.query.mainOrigin === 'string' ? req.query.mainOrigin : null;
+
+    if (encryptedCtx) {
+      if (!tokenManager) {
+        logger.warn('scramjet_proxy.frame.missing_token_manager');
+        res
+          .status(403)
+          .type('text/plain')
+          .send('Unauthorized parent origin for VBrowser+ proxy frame.');
+        return;
+      }
+      const verified = tokenManager.verifyFrameToken(encryptedCtx);
+      if (!verified.valid || !verified.payload) {
+        logger.warn('scramjet_proxy.frame.invalid_ctx', {
+          reason: verified.reason || 'Invalid frame token',
+        });
+        res
+          .status(403)
+          .type('text/plain')
+          .send('Unauthorized parent origin for VBrowser+ proxy frame.');
+        return;
+      }
+      requestedMainOrigin = verified.payload.origin;
+    }
+
     const allowedMainOrigin = resolveAllowedMainOriginForProxy(
       req,
       appConfig,
@@ -623,7 +652,7 @@ export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig
 
     if (!allowedMainOrigin) {
       logger.warn('scramjet_proxy.frame.denied_main_origin', {
-        requestedMainOrigin,
+        hasEncryptedCtx: Boolean(encryptedCtx),
       });
       res
         .status(403)
@@ -670,7 +699,10 @@ export function createScramjetRuntimeRouter(appConfig: AppConfig = defaultConfig
   return router;
 }
 
-export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): express.Express {
+export function createScramjetProxyApp(
+  appConfig: AppConfig = defaultConfig,
+  tokenManager?: WispTokenManager
+): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -684,7 +716,7 @@ export function createScramjetProxyApp(appConfig: AppConfig = defaultConfig): ex
     return app;
   }
 
-  app.use('/', createScramjetRuntimeRouter(appConfig));
+  app.use('/', createScramjetRuntimeRouter(appConfig, tokenManager));
 
   // Never expose main-app /api/* or legacy proxy routes on the separate Scramjet proxy origin
   app.use((req, res) => {

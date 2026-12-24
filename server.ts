@@ -41,7 +41,7 @@ export async function createHorizonServer(deps: HorizonServerDeps = {}) {
       secret: config.proxySecretKey,
       ttlMs: config.wispTokenTtlMs,
     });
-  const scramjetApp = deps.scramjetProxyApp ?? createScramjetProxyApp(config);
+  const scramjetApp = deps.scramjetProxyApp ?? createScramjetProxyApp(config, wispTokenManager);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -106,7 +106,7 @@ export async function createHorizonServer(deps: HorizonServerDeps = {}) {
   app.use('/api/crypto', createCryptoRouter());
   app.use('/', createVBrowserPlusRouter({ appConfig: config, tokenManager: wispTokenManager }));
   if (config.vbrowserPlusEnabled && config.vbrowserPlusAllowSameOrigin) {
-    app.use('/', createScramjetRuntimeRouter(config));
+    app.use('/', createScramjetRuntimeRouter(config, wispTokenManager));
   }
   app.use('/', createHeadlessRouter());
   app.use('/api', createStateRouter({ bookmarksRepo, historyRepo, tabsRepo }));
@@ -140,7 +140,7 @@ if (isMainModule) {
     secret: config.proxySecretKey,
     ttlMs: config.wispTokenTtlMs,
   });
-  const scramjetApp = createScramjetProxyApp(config);
+  const scramjetApp = createScramjetProxyApp(config, sharedWispTokenManager);
 
   createHorizonServer({
     wispTokenManager: sharedWispTokenManager,

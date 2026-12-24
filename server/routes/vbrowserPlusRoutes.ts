@@ -114,6 +114,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
     registerObservedMainOrigin(mainOrigin);
 
     const { token, expiresAt } = deps.tokenManager.mintToken(normalizedProxy);
+    const { frameToken } = deps.tokenManager.mintFrameToken(mainOrigin);
     const wispUrl = buildWispWsUrl(req, token, appConfig);
 
     logger.info('vbrowser_plus.session.minted', {
@@ -125,6 +126,7 @@ export function createVBrowserPlusRouter(deps: VBrowserPlusRouterDeps): Router {
     res.json({
       ok: true,
       token,
+      frameToken,
       expiresAt,
       ttlMs: appConfig.wispTokenTtlMs,
       wispUrl,

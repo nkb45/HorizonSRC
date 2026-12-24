@@ -77,29 +77,100 @@ export class SlidingWindowRateLimiter {
   }
 }
 
-function deriveSecretKey(rawSecret?: string): Buffer {
+function deriveKey(rawSecret: Buffer, purpose: string): Buffer {
+  return crypto
+    .createHash('sha256')
+    .update(purpose)
+    .update(':')
+    .update(rawSecret)
+    .digest();
+}
+
+function deriveRootSecret(rawSecret?: string): Buffer {
   if (rawSecret && rawSecret.trim()) {
     return crypto
       .createHash('sha256')
-      .update(`horizonsrc-wisp-token:${rawSecret.trim()}`)
+      .update(`horizonsrc-vbp-root:${rawSecret.trim()}`)
       .digest();
   }
   return crypto.randomBytes(32);
 }
 
+const WISP_TOKEN_AAD = Buffer.from('horizonsrc-wisp-token-v2', 'utf8');
+const FRAME_TOKEN_AAD = Buffer.from('horizonsrc-vbp-frame-v1', 'utf8');
+const GCM_IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+const MIN_FRAME_TOKEN_TTL_MS = 30 * 60 * 1000;
+
+function encryptPayload(key: Buffer, aad: Buffer, payload: Record<string, unknown>): string {
+  const iv = crypto.randomBytes(GCM_IV_BYTES);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(aad);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, ciphertext]).toString('base64url');
+}
+
+function decryptPayload(key: Buffer, aad: Buffer, rawToken: string): Record<string, unknown> | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(rawToken)) {
+    return null;
+  }
+  let raw: Buffer;
+  try {
+    raw = Buffer.from(rawToken, 'base64url');
+  } catch {
+    return null;
+  }
+  if (raw.length <= GCM_IV_BYTES + GCM_TAG_BYTES) {
+    return null;
+  }
+  const iv = raw.subarray(0, GCM_IV_BYTES);
+  const tag = raw.subarray(GCM_IV_BYTES, GCM_IV_BYTES + GCM_TAG_BYTES);
+  const ciphertext = raw.subarray(GCM_IV_BYTES + GCM_TAG_BYTES);
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decrypted) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface FrameTokenPayload {
+  origin: string;
+  iat: number;
+  exp: number;
+}
+
+export interface FrameTokenVerificationResult {
+  valid: boolean;
+  payload?: FrameTokenPayload;
+  reason?: string;
+}
+
 export class WispTokenManager {
-  private readonly secret: Buffer;
+  private readonly wispKey: Buffer;
+  private readonly frameKey: Buffer;
   private readonly ttlMs: number;
+  private readonly frameTtlMs: number;
   private readonly maxUsesPerToken: number;
   private readonly usedCounts = new Map<string, { count: number; exp: number }>();
 
   constructor(options: {
     secret?: string;
     ttlMs?: number;
+    frameTtlMs?: number;
     maxUsesPerToken?: number;
   } = {}) {
-    this.secret = deriveSecretKey(options.secret);
+    const rootSecret = deriveRootSecret(options.secret);
+    this.wispKey = deriveKey(rootSecret, 'horizonsrc-wisp-token-enc');
+    this.frameKey = deriveKey(rootSecret, 'horizonsrc-vbp-frame-enc');
     this.ttlMs = Math.max(1_000, options.ttlMs ?? 180_000);
+    this.frameTtlMs = Math.max(1_000, options.frameTtlMs ?? Math.max(this.ttlMs, MIN_FRAME_TOKEN_TTL_MS));
     this.maxUsesPerToken = Math.max(1, options.maxUsesPerToken ?? 16);
   }
 
@@ -119,16 +190,12 @@ export class WispTokenManager {
       exp: now + this.ttlMs,
     };
 
-    const payloadEncoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-    const sig = crypto
-      .createHmac('sha256', this.secret)
-      .update(payloadEncoded)
-      .digest('base64url');
+    const token = encryptPayload(this.wispKey, WISP_TOKEN_AAD, { ...payload });
 
     this.pruneExpiredUses(now);
 
     return {
-      token: `${payloadEncoded}.${sig}`,
+      token,
       expiresAt: payload.exp,
       payload,
     };
@@ -151,37 +218,11 @@ export class WispTokenManager {
       return { valid: false, reason: 'Missing or invalid Origin header' };
     }
 
-    const dotIdx = rawToken.indexOf('.');
-    if (dotIdx <= 0 || dotIdx === rawToken.length - 1 || rawToken.indexOf('.', dotIdx + 1) !== -1) {
-      return { valid: false, reason: 'Malformed token structure' };
+    const record = decryptPayload(this.wispKey, WISP_TOKEN_AAD, rawToken);
+    if (!record) {
+      return { valid: false, reason: 'Invalid or tampered token' };
     }
 
-    const payloadEncoded = rawToken.slice(0, dotIdx);
-    const providedSig = rawToken.slice(dotIdx + 1);
-    const expectedSig = crypto
-      .createHmac('sha256', this.secret)
-      .update(payloadEncoded)
-      .digest('base64url');
-
-    const a = Buffer.from(providedSig, 'utf8');
-    const b = Buffer.from(expectedSig, 'utf8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return { valid: false, reason: 'Invalid token signature' };
-    }
-
-    let parsed: unknown;
-    try {
-      const jsonStr = Buffer.from(payloadEncoded, 'base64url').toString('utf8');
-      parsed = JSON.parse(jsonStr);
-    } catch {
-      return { valid: false, reason: 'Corrupt token payload' };
-    }
-
-    if (!parsed || typeof parsed !== 'object') {
-      return { valid: false, reason: 'Invalid token payload object' };
-    }
-
-    const record = parsed as Partial<WispTokenPayload>;
     if (
       typeof record.jti !== 'string' ||
       !/^[a-f0-9]{16,64}$/.test(record.jti) ||
@@ -224,6 +265,75 @@ export class WispTokenManager {
       valid: true,
       payload: {
         jti: record.jti,
+        origin: tokenOrigin,
+        iat: record.iat,
+        exp: record.exp,
+      },
+    };
+  }
+
+  mintFrameToken(
+    mainOrigin: string,
+    now: number = Date.now()
+  ): { frameToken: string; expiresAt: number; payload: FrameTokenPayload } {
+    const normalized = normalizeOrigin(mainOrigin);
+    if (!normalized) {
+      throw new Error('Invalid main origin for frame token');
+    }
+
+    const payload: FrameTokenPayload = {
+      origin: normalized,
+      iat: now,
+      exp: now + this.frameTtlMs,
+    };
+
+    return {
+      frameToken: encryptPayload(this.frameKey, FRAME_TOKEN_AAD, { ...payload }),
+      expiresAt: payload.exp,
+      payload,
+    };
+  }
+
+  verifyFrameToken(
+    rawToken: string | undefined | null,
+    options: { now?: number } = {}
+  ): FrameTokenVerificationResult {
+    const now = options.now ?? Date.now();
+    if (!rawToken || typeof rawToken !== 'string' || rawToken.length > 1024) {
+      return { valid: false, reason: 'Missing or malformed frame token' };
+    }
+
+    const record = decryptPayload(this.frameKey, FRAME_TOKEN_AAD, rawToken);
+    if (!record) {
+      return { valid: false, reason: 'Invalid or tampered frame token' };
+    }
+
+    if (
+      typeof record.origin !== 'string' ||
+      typeof record.iat !== 'number' ||
+      typeof record.exp !== 'number' ||
+      !Number.isFinite(record.iat) ||
+      !Number.isFinite(record.exp)
+    ) {
+      return { valid: false, reason: 'Incomplete frame token claims' };
+    }
+
+    if (now > record.exp) {
+      return { valid: false, reason: 'Frame token expired' };
+    }
+
+    if (record.iat > now + 30_000) {
+      return { valid: false, reason: 'Frame token issued in the future' };
+    }
+
+    const tokenOrigin = normalizeOrigin(record.origin);
+    if (!tokenOrigin) {
+      return { valid: false, reason: 'Invalid frame token origin' };
+    }
+
+    return {
+      valid: true,
+      payload: {
         origin: tokenOrigin,
         iat: record.iat,
         exp: record.exp,

@@ -15,6 +15,7 @@ interface VBrowserPlusViewportProps {
   isVisible: boolean;
   activeTabId: string;
   proxyOrigin: string;
+  frameToken: string;
   wispUrl: string;
   tokenExpiresAt: number | null;
   commandRef: MutableRefObject<VBrowserPlusHandle | null>;
@@ -39,6 +40,7 @@ export function VBrowserPlusViewport({
   isVisible,
   activeTabId,
   proxyOrigin,
+  frameToken,
   wispUrl,
   tokenExpiresAt,
   commandRef,
@@ -218,8 +220,13 @@ export function VBrowserPlusViewport({
     };
   }, [proxyOrigin]);
 
-  const frameSrc = `${proxyOrigin}/vbrowser-plus/frame?mainOrigin=${encodeURIComponent(
-    window.location.origin
+  // Pin the initial encrypted frameToken per proxyOrigin so routine Wisp token refreshes never reload the iframe
+  const initialCtxRef = useRef<{ origin: string; token: string } | null>(null);
+  if (!initialCtxRef.current || initialCtxRef.current.origin !== proxyOrigin) {
+    initialCtxRef.current = { origin: proxyOrigin, token: frameToken };
+  }
+  const frameSrc = `${proxyOrigin}/vbrowser-plus/frame?ctx=${encodeURIComponent(
+    initialCtxRef.current.token
   )}`;
 
   return (

@@ -534,6 +534,7 @@ export function ProxyViewport({
             isVisible={!isHomeScreenVisible && activeTab.proxyMode === 'browser_plus'}
             activeTabId={activeTab.id}
             proxyOrigin={vbrowserPlusSession.proxyOrigin}
+            frameToken={vbrowserPlusSession.frameToken}
             wispUrl={vbrowserPlusSession.wispUrl}
             tokenExpiresAt={vbrowserPlusSession.expiresAt}
             commandRef={vbrowserPlusCommandRef}
