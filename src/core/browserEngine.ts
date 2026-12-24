@@ -358,8 +358,8 @@ export function useHorizonBrowser() {
     return Boolean(expected && source === expected.contentWindow);
   }, []);
 
-  const requestStateSync = useCallback((sid: string) => {
-    setStateSyncSrc(`/api/state/sync?sid=${encodeURIComponent(sid)}&ts=${Date.now()}`);
+  const requestStateSync = useCallback((_sid: string) => {
+    // Disabled: bookmarks, history, and tabs are strictly isolated per browser (IndexedDB).
   }, []);
 
   const isSessionReady = useCallback(() => sessionRef.current.status === 'ready', []);
@@ -518,29 +518,8 @@ export function useHorizonBrowser() {
     };
   }, [performJsonKeyExchangeFallback, session.status]);
 
-  const syncTabsToDb = useCallback(async (nextTabs: BrowserTab[], nextActiveId: string) => {
-    const curSession = sessionRef.current;
-    const key = aesKeyRef.current;
-    if (curSession.status !== 'ready' || !curSession.sessionId || !curSession.csrfSecret || !key) {
-      return;
-    }
-
-    const serialized = await Promise.all(
-      nextTabs.map(async (tab) => ({
-        id: tab.id,
-        title: tab.title,
-        isActive: tab.id === nextActiveId,
-        encryptedUrl: tab.currentUrl
-          ? await encryptUrlWithAesGcm(key, tab.currentUrl, curSession.sessionId!)
-          : '',
-      }))
-    );
-
-    submitHiddenFormPost('/api/tabs/sync', STATE_BRIDGE_NAME, {
-      sid: curSession.sessionId,
-      csrf: curSession.csrfSecret,
-      tabsJson: JSON.stringify(serialized),
-    });
+  const syncTabsToDb = useCallback(async (_nextTabs: BrowserTab[], _nextActiveId: string) => {
+    // Disabled: never upload open tabs to shared server memory.
   }, []);
 
   // Central postMessage listener for crypto bridge, SQLite bridge, and isolated proxy iframes
@@ -629,12 +608,7 @@ export function useHorizonBrowser() {
         }
 
         if (data.type === 'HORIZON_STATE_SYNC') {
-          if (Array.isArray(data.bookmarks)) setBookmarks(data.bookmarks);
-          if (Array.isArray(data.history)) setHistory(data.history);
-          if (!hasRestoredTabsRef.current && Array.isArray(data.tabs) && data.tabs.length > 0) {
-            hasRestoredTabsRef.current = true;
-            dispatch({ type: 'RESTORE_SAVED_TABS', saved: data.tabs });
-          }
+          // Ignore shared server bookmarks/history/tabs; library data lives strictly in IndexedDB per browser.
           return;
         }
       }
@@ -834,54 +808,19 @@ export function useHorizonBrowser() {
   );
 
   const addBookmarkForActiveTab = useCallback(async () => {
-    if (!activeTab || !activeTab.currentUrl) return;
-    const curSession = sessionRef.current;
-    const key = aesKeyRef.current;
-    if (curSession.status !== 'ready' || !curSession.sessionId || !curSession.csrfSecret || !key) {
-      return;
-    }
-
-    const encryptedUrl = await encryptUrlWithAesGcm(
-      key,
-      activeTab.currentUrl,
-      curSession.sessionId
-    );
-
-    submitHiddenFormPost('/api/bookmarks/add', STATE_BRIDGE_NAME, {
-      sid: curSession.sessionId,
-      csrf: curSession.csrfSecret,
-      encryptedUrl,
-      title: activeTab.title || activeTab.currentUrl,
-    });
-  }, [activeTab]);
-
-  const deleteBookmark = useCallback((id: number) => {
-    const curSession = sessionRef.current;
-    if (!curSession.sessionId || !curSession.csrfSecret) return;
-    submitHiddenFormPost('/api/bookmarks/delete', STATE_BRIDGE_NAME, {
-      sid: curSession.sessionId,
-      csrf: curSession.csrfSecret,
-      id: String(id),
-    });
+    // Disabled: bookmarks are stored strictly per browser in IndexedDB.
   }, []);
 
-  const deleteHistoryEntry = useCallback((id: number) => {
-    const curSession = sessionRef.current;
-    if (!curSession.sessionId || !curSession.csrfSecret) return;
-    submitHiddenFormPost('/api/history/delete', STATE_BRIDGE_NAME, {
-      sid: curSession.sessionId,
-      csrf: curSession.csrfSecret,
-      id: String(id),
-    });
+  const deleteBookmark = useCallback((_id: number) => {
+    // Disabled: bookmarks are stored strictly per browser in IndexedDB.
+  }, []);
+
+  const deleteHistoryEntry = useCallback((_id: number) => {
+    // Disabled: history is stored strictly per browser in IndexedDB.
   }, []);
 
   const clearAllHistory = useCallback(() => {
-    const curSession = sessionRef.current;
-    if (!curSession.sessionId || !curSession.csrfSecret) return;
-    submitHiddenFormPost('/api/history/clear', STATE_BRIDGE_NAME, {
-      sid: curSession.sessionId,
-      csrf: curSession.csrfSecret,
-    });
+    // Disabled: history is stored strictly per browser in IndexedDB.
   }, []);
 
   const persistCurrentTabs = useCallback(() => {

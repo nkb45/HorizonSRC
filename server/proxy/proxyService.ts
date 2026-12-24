@@ -151,13 +151,6 @@ export async function handlePageProxy(req: PageProxyRequest): Promise<PageProxyR
       encryptTargetUrl: (nextUrl) => encryptUrl(aesKey, nextUrl, req.sessionId),
     });
 
-    req.historyRepo.recordVisit(
-      req.tabId || 'default',
-      rewritten.title,
-      upstream.finalUrl,
-      upstream.statusCode
-    );
-
     logger.info('proxy.page.ok', { statusCode: upstream.statusCode, bytes: upstream.body.length });
 
     return {
@@ -183,13 +176,6 @@ export async function handlePageProxy(req: PageProxyRequest): Promise<PageProxyR
       contentType: upstream.contentType,
     };
   }
-
-  req.historyRepo.recordVisit(
-    req.tabId || 'default',
-    upstream.finalUrl,
-    upstream.finalUrl,
-    upstream.statusCode
-  );
 
   const safeBody = mime === 'image/svg+xml' ? sanitizeSvgBuffer(upstream.body) : upstream.body;
   return {

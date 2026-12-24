@@ -85,19 +85,19 @@ function verifyMutationSession(
   return { sessionId: session.sessionId, aesKey: session.aesKey };
 }
 
-function buildSnapshotPayload(deps: StateRouterDeps): Record<string, unknown> {
+function buildEmptySnapshotPayload(): Record<string, unknown> {
   return {
     type: 'HORIZON_STATE_SYNC',
-    bookmarks: deps.bookmarksRepo.listAll(),
-    history: deps.historyRepo.listRecent(100),
-    tabs: deps.tabsRepo.listAll(),
+    bookmarks: [],
+    history: [],
+    tabs: [],
   };
 }
 
-export function createStateRouter(deps: StateRouterDeps): Router {
+export function createStateRouter(_deps: StateRouterDeps): Router {
   const router = Router();
 
-  // Read state via GET in hidden bridge iframe (zero fetch)
+  // State is strictly client-side (IndexedDB per browser); never return shared server records.
   router.get('/state/sync', (req, res) => {
     const sid = typeof req.query.sid === 'string' ? req.query.sid.trim() : '';
     const session = keyExchangeManager.getSession(sid);
@@ -105,38 +105,17 @@ export function createStateRouter(deps: StateRouterDeps): Router {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Invalid session' }, 401);
       return;
     }
-    sendStateBridge(res, buildSnapshotPayload(deps));
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
-  // Add/update bookmark via native form POST
+  // Disabled global mutations: bookmarks, history, and tabs are never stored in shared server memory.
   router.post('/bookmarks/add', (req, res) => {
     const session = verifyMutationSession(req);
     if (!session) {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Unauthorized' }, 403);
       return;
     }
-
-    const encryptedUrl =
-      typeof req.body?.encryptedUrl === 'string' ? req.body.encryptedUrl.trim() : '';
-    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-    const rawFolder = typeof req.body?.folder === 'string' ? req.body.folder.trim() : 'default';
-
-    try {
-      const decrypted = decryptUrl(session.aesKey, encryptedUrl, session.sessionId);
-      const parsed = validateTargetUrl(decrypted, config.allowedPorts);
-      deps.bookmarksRepo.upsert(rawTitle || parsed.toString(), parsed.toString(), rawFolder);
-      logger.info('bookmarks.upsert');
-      sendStateBridge(res, buildSnapshotPayload(deps));
-    } catch (err) {
-      sendStateBridge(
-        res,
-        {
-          type: 'HORIZON_STATE_ERROR',
-          error: err instanceof Error ? err.message : 'Invalid bookmark URL',
-        },
-        400
-      );
-    }
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
   router.post('/bookmarks/delete', (req, res) => {
@@ -145,16 +124,7 @@ export function createStateRouter(deps: StateRouterDeps): Router {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Unauthorized' }, 403);
       return;
     }
-
-    const id = Number.parseInt(String(req.body?.id ?? ''), 10);
-    if (!Number.isInteger(id) || id <= 0) {
-      sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Invalid bookmark id' }, 400);
-      return;
-    }
-
-    deps.bookmarksRepo.deleteById(id);
-    logger.info('bookmarks.delete');
-    sendStateBridge(res, buildSnapshotPayload(deps));
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
   router.post('/history/delete', (req, res) => {
@@ -163,16 +133,7 @@ export function createStateRouter(deps: StateRouterDeps): Router {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Unauthorized' }, 403);
       return;
     }
-
-    const id = Number.parseInt(String(req.body?.id ?? ''), 10);
-    if (!Number.isInteger(id) || id <= 0) {
-      sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Invalid history id' }, 400);
-      return;
-    }
-
-    deps.historyRepo.deleteById(id);
-    logger.info('history.delete');
-    sendStateBridge(res, buildSnapshotPayload(deps));
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
   router.post('/history/clear', (req, res) => {
@@ -181,10 +142,7 @@ export function createStateRouter(deps: StateRouterDeps): Router {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Unauthorized' }, 403);
       return;
     }
-
-    deps.historyRepo.clearAll();
-    logger.info('history.clear');
-    sendStateBridge(res, buildSnapshotPayload(deps));
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
   router.post('/tabs/sync', (req, res) => {
@@ -193,33 +151,7 @@ export function createStateRouter(deps: StateRouterDeps): Router {
       sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Unauthorized' }, 403);
       return;
     }
-
-    const rawTabsJson = typeof req.body?.tabsJson === 'string' ? req.body.tabsJson : '';
-    try {
-      const parsed = JSON.parse(rawTabsJson);
-      if (!Array.isArray(parsed)) {
-        throw new Error('Invalid tabs payload');
-      }
-      const cleaned = parsed
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item) => {
-          const id = typeof item.id === 'string' ? item.id.trim() : '';
-          const title = typeof item.title === 'string' ? item.title.trim() : 'New Tab';
-          const isActive = Boolean(item.isActive);
-          let url = '';
-          if (typeof item.encryptedUrl === 'string' && item.encryptedUrl.trim()) {
-            const dec = decryptUrl(session.aesKey, item.encryptedUrl.trim(), session.sessionId);
-            url = validateTargetUrl(dec, config.allowedPorts).toString();
-          }
-          return { id, title, url, isActive };
-        })
-        .filter((t) => t.id.length > 0);
-
-      deps.tabsRepo.replaceAll(cleaned);
-      sendStateBridge(res, buildSnapshotPayload(deps));
-    } catch {
-      sendStateBridge(res, { type: 'HORIZON_STATE_ERROR', error: 'Invalid tabs payload' }, 400);
-    }
+    sendStateBridge(res, buildEmptySnapshotPayload());
   });
 
   return router;
