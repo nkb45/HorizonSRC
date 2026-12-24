@@ -17,6 +17,7 @@ import {
   type HeadlessRenderMode,
   type HeadlessStatusSnapshot,
 } from '../core/headlessClient';
+import type { VBrowserPlusConfig } from '../core/vbrowserPlusClient';
 import type { HomeWallpaper } from '../core/wallpapers';
 import type { AppMode } from './TabStrip';
 
@@ -40,6 +41,7 @@ interface SettingsPopoverProps {
   onSelectWallpaper?: (id: string) => void;
   onUploadWallpaper?: (file: File) => Promise<void> | void;
   onDeleteCustomWallpaper?: (id: string) => void;
+  vbrowserPlusConfig?: VBrowserPlusConfig | null;
 }
 
 const CLOSE_ANIMATION_MS = 150;
@@ -64,6 +66,7 @@ export function SettingsPopover({
   onSelectWallpaper,
   onUploadWallpaper,
   onDeleteCustomWallpaper,
+  vbrowserPlusConfig = null,
 }: SettingsPopoverProps) {
   const [open, setOpen] = useState(false);
   const [rendered, setRendered] = useState(false);
@@ -219,7 +222,7 @@ export function SettingsPopover({
               Mode
             </div>
             <div
-              className="grid grid-cols-3 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
+              className="grid grid-cols-2 gap-1 rounded-[3px] bg-white/[0.06] p-0.5 ring-1 ring-white/[0.10]"
               role="group"
               aria-label="Proxy mode"
             >
@@ -235,6 +238,19 @@ export function SettingsPopover({
                 }`}
               >
                 VBrowser
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={mode === 'browser_plus'}
+                onClick={() => onModeChange('browser_plus')}
+                className={`cursor-pointer rounded-[2px] px-1.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                  mode === 'browser_plus'
+                    ? 'bg-white/[0.18] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                    : 'text-white/60 hover:text-white'
+                }`}
+              >
+                VBrowser+
               </button>
               <button
                 type="button"
@@ -263,6 +279,12 @@ export function SettingsPopover({
                 HTML
               </button>
             </div>
+
+            {mode === 'browser_plus' && vbrowserPlusConfig && !vbrowserPlusConfig.available && (
+              <p className="mt-2 rounded-[3px] border border-white/[0.12] bg-white/[0.06] px-2 py-1.5 text-[10.5px] leading-snug text-white/75">
+                {vbrowserPlusConfig.unavailableReason || 'VBrowser+ separate proxy origin is not configured.'}
+              </p>
+            )}
 
             {mode === 'headless' && headlessStatus && !headlessStatus.available && (
               <p className="mt-2 rounded-[3px] border border-white/[0.12] bg-white/[0.06] px-2 py-1.5 text-[10.5px] leading-snug text-white/75">
@@ -631,7 +653,7 @@ export function SettingsPopover({
               </div>
             )}
 
-            {(mode === 'browser' || mode === 'headless') && onClearCookies && (
+            {(mode === 'browser' || mode === 'browser_plus' || mode === 'headless') && onClearCookies && (
               <div className="mt-3 space-y-2 border-t border-white/[0.10] pt-2.5">
                 {mode === 'headless' && onToggleHeadlessBlockMedia && (
                   <button

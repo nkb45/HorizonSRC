@@ -1,0 +1,479 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import type net from 'node:net';
+import test from 'node:test';
+import express from 'express';
+import WebSocket from 'ws';
+import { loadConfig } from '../config.ts';
+import { createVBrowserPlusRouter } from '../routes/vbrowserPlusRoutes.ts';
+import { SsrfBlockedError } from '../security/ipGuard.ts';
+import { InvalidTargetUrlError } from '../security/urlValidator.ts';
+import {
+  clearObservedMainOrigins,
+  isProxyOriginRequest,
+  resolveScramjetProxyOrigin,
+} from '../vbrowserPlus/originHelper.ts';
+import { createScramjetProxyApp } from '../vbrowserPlus/scramjetProxyApp.ts';
+import { WispTokenManager } from '../vbrowserPlus/wispAuth.ts';
+import {
+  applyWispSecurityOptions,
+  attachWispGateway,
+  createGuardedWispTcpSocketClass,
+  DisabledUDPSocket,
+  validateAndResolveWispTarget,
+} from '../vbrowserPlus/wispGateway.ts';
+import { server as wisp } from '@mercuryworkshop/wisp-js/server';
+
+const PROXY_ORIGIN = 'http://localhost:3001';
+const MAIN_ORIGIN = 'http://localhost:3000';
+
+function startHttpServer(handler: http.RequestListener): Promise<{ server: http.Server; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(handler);
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed to bind ephemeral port'));
+        return;
+      }
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+function closeHttpServer(server: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+async function rawUpgradeStatus(
+  port: number,
+  path: string,
+  headers: Record<string, string>
+): Promise<{ statusCode: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path,
+      method: 'GET',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version': '13',
+        ...headers,
+      },
+    });
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(Buffer.from(c)));
+      res.on('end', () => {
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      resolve({ statusCode: 101, body: '' });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('WispTokenManager enforces signature, expiry, origin binding, and usage limits', () => {
+  const manager = new WispTokenManager({
+    secret: 'unit-test-secret',
+    ttlMs: 10_000,
+    maxUsesPerToken: 2,
+  });
+
+  const now = 1_700_000_000_000;
+  const { token } = manager.mintToken(PROXY_ORIGIN, now);
+
+  assert.equal(manager.verifyToken(token, PROXY_ORIGIN, { now: now + 100 }).valid, true);
+  assert.equal(manager.verifyToken(token, PROXY_ORIGIN, { now: now + 200 }).valid, true);
+  // Exceeded maxUsesPerToken = 2
+  assert.equal(manager.verifyToken(token, PROXY_ORIGIN, { now: now + 300 }).valid, false);
+
+  const fresh = manager.mintToken(PROXY_ORIGIN, now).token;
+  // Wrong / missing / null origins must fail
+  assert.equal(manager.verifyToken(fresh, MAIN_ORIGIN, { now, consumeUse: false }).valid, false);
+  assert.equal(manager.verifyToken(fresh, 'https://evil.example', { now, consumeUse: false }).valid, false);
+  assert.equal(manager.verifyToken(fresh, 'null', { now, consumeUse: false }).valid, false);
+  assert.equal(manager.verifyToken(fresh, undefined, { now, consumeUse: false }).valid, false);
+
+  // Expired token must fail
+  assert.equal(manager.verifyToken(fresh, PROXY_ORIGIN, { now: now + 10_001, consumeUse: false }).valid, false);
+
+  // Tampered token must fail
+  const tampered = `${fresh.slice(0, -4)}AAAA`;
+  assert.equal(manager.verifyToken(tampered, PROXY_ORIGIN, { now, consumeUse: false }).valid, false);
+});
+
+test('Wisp gateway rejects unauthorized upgrades, enforces Origin and token, and enforces connection & rate limits', async () => {
+  const appConfig = {
+    ...loadConfig(),
+    port: 3000,
+    scramjetProxyOrigin: PROXY_ORIGIN,
+    wispMaxConnections: 2,
+    wispMaxConnectionsPerIp: 2,
+    wispUpgradeRateLimitPerMin: 10,
+    wispTokenTtlMs: 30_000,
+  };
+
+  const tokenManager = new WispTokenManager({ secret: 'gw-test-secret', ttlMs: 30_000 });
+  const { server, port } = await startHttpServer((_req, res) => {
+    res.statusCode = 404;
+    res.end();
+  });
+
+  try {
+    attachWispGateway(server, { appConfig, tokenManager });
+    const validToken = tokenManager.mintToken(PROXY_ORIGIN).token;
+
+    // 1. Missing token -> 401
+    const missingToken = await rawUpgradeStatus(port, '/wisp/', { Origin: PROXY_ORIGIN });
+    assert.equal(missingToken.statusCode, 401);
+
+    // 2. Missing Origin -> 401
+    const missingOrigin = await rawUpgradeStatus(
+      port,
+      `/wisp/${encodeURIComponent(validToken)}/`,
+      {}
+    );
+    assert.equal(missingOrigin.statusCode, 401);
+
+    // 3. Main origin trying to use Wisp directly (must only allow proxy origin) -> 401
+    const mainOriginAttempt = await rawUpgradeStatus(
+      port,
+      `/wisp/${encodeURIComponent(validToken)}/`,
+      { Origin: MAIN_ORIGIN }
+    );
+    assert.equal(mainOriginAttempt.statusCode, 401);
+
+    // 4. Third-party origin -> 401
+    const evilOriginAttempt = await rawUpgradeStatus(
+      port,
+      `/wisp/${encodeURIComponent(validToken)}/`,
+      { Origin: 'https://attacker.example' }
+    );
+    assert.equal(evilOriginAttempt.statusCode, 401);
+
+    // 5. Invalid/tampered token -> 401
+    const badTokenAttempt = await rawUpgradeStatus(port, '/wisp/invalid.token/', {
+      Origin: PROXY_ORIGIN,
+    });
+    assert.equal(badTokenAttempt.statusCode, 401);
+
+    // 6. Valid Origin + Valid Token -> opens Wisp WebSocket and completes Wisp v2 handshake
+    const openWs = (tok: string): Promise<WebSocket> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/wisp/${encodeURIComponent(tok)}/`,
+          ['wisp-v2'],
+          { headers: { Origin: PROXY_ORIGIN } }
+        );
+        ws.once('open', () => resolve(ws));
+        ws.once('unexpected-response', (_req, res) => {
+          reject(new Error(`Unexpected HTTP ${res.statusCode}`));
+        });
+        ws.once('error', reject);
+      });
+
+    const ws1 = await openWs(validToken);
+    const ws2 = await openWs(validToken);
+
+    // 7. Third concurrent connection exceeds wispMaxConnections (2) -> 429 Too Many Requests
+    const overConn = await rawUpgradeStatus(
+      port,
+      `/wisp/${encodeURIComponent(validToken)}/`,
+      { Origin: PROXY_ORIGIN }
+    );
+    assert.equal(overConn.statusCode, 429);
+
+    ws1.close();
+    ws2.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // 8. Rate limit check after exhausting remaining 7 allowed upgrades in the 10/min window
+    let gotRateLimited = false;
+    for (let i = 0; i < 12; i++) {
+      const tok = tokenManager.mintToken(PROXY_ORIGIN).token;
+      const res = await rawUpgradeStatus(port, `/wisp/${encodeURIComponent(tok)}/`, {
+        Origin: PROXY_ORIGIN,
+      });
+      if (res.statusCode === 429) {
+        gotRateLimited = true;
+        break;
+      }
+    }
+    assert.equal(gotRateLimited, true, 'Expected burst Wisp upgrades to hit 429 rate limit');
+  } finally {
+    await closeHttpServer(server);
+  }
+});
+
+test('Wisp SSRF guard disables UDP, blocks private/loopback/metadata/rebinding DNS, and pins validated IP on connect', async () => {
+  const allowedPorts = new Set([80, 443]);
+  const appConfig = {
+    ...loadConfig(),
+    allowedPorts,
+  };
+  applyWispSecurityOptions(appConfig);
+
+  assert.equal(wisp.options.allow_udp_streams, false);
+  assert.equal(wisp.options.allow_private_ips, false);
+  assert.equal(wisp.options.allow_loopback_ips, false);
+  assert.equal(wisp.options.dns_ttl, 0);
+
+  // UDP socket class rejects connect/send with SsrfBlockedError
+  const disabledUdp = new DisabledUDPSocket('1.1.1.1', 53);
+  await assert.rejects(() => disabledUdp.connect(), SsrfBlockedError);
+  await assert.rejects(() => disabledUdp.send(), SsrfBlockedError);
+
+  // Blocked hostnames & IPs
+  const ssrfTargets: Array<[string, number]> = [
+    ['localhost', 80],
+    ['sub.localhost', 443],
+    ['127.0.0.1', 80],
+    ['::1', 443],
+    ['::ffff:127.0.0.1', 80],
+    ['10.0.0.5', 443],
+    ['172.16.0.1', 443],
+    ['192.168.1.10', 80],
+    ['100.64.0.1', 443],
+    ['169.254.169.254', 80],
+    ['metadata.google.internal', 80],
+    ['service.internal', 443],
+    ['printer.local', 80],
+    ['redis', 80],
+  ];
+  for (const [host, port] of ssrfTargets) {
+    await assert.rejects(
+      () => validateAndResolveWispTarget(host, port, allowedPorts),
+      SsrfBlockedError,
+      `Expected ${host}:${port} to be blocked`
+    );
+  }
+
+  // Disallowed ports
+  for (const badPort of [22, 25, 3306, 6379, 8080, 0, 65536]) {
+    await assert.rejects(
+      () => validateAndResolveWispTarget('93.184.216.34', badPort, allowedPorts),
+      InvalidTargetUrlError,
+      `Expected port ${badPort} to be rejected`
+    );
+  }
+
+  // Split-record DNS rebinding rejection
+  await assert.rejects(
+    () =>
+      validateAndResolveWispTarget('rebind.example.com', 443, allowedPorts, async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ]),
+    SsrfBlockedError
+  );
+
+  // Pinned IP connect verification using fake net.Socket to record exact options passed to socket.connect
+  const connectCalls: Array<Record<string, unknown>> = [];
+  const targetConnectEvents: Array<{ hostname: string; ip: string; port: number; family: 4 | 6 }> = [];
+
+  class FakeNetSocket extends EventEmitter {
+    destroyed = false;
+    writable = true;
+    setNoDelay() {
+      return this;
+    }
+    connect(opts: Record<string, unknown>) {
+      connectCalls.push(opts);
+      queueMicrotask(() => this.emit('connect'));
+      return this;
+    }
+    write(_data: unknown, cb?: () => void) {
+      cb?.();
+      return true;
+    }
+    end() {
+      return this;
+    }
+    destroy() {
+      this.destroyed = true;
+      return this;
+    }
+    pause() {
+      return this;
+    }
+    resume() {
+      return this;
+    }
+  }
+
+  const GuardedSocket = createGuardedWispTcpSocketClass({
+    allowedPorts,
+    dnsResolver: async (hostname) => {
+      if (hostname === 'rebind-later.example.com') {
+        return [
+          { address: '93.184.216.34', family: 4 },
+          { address: '169.254.169.254', family: 4 },
+        ];
+      }
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+    socketFactory: () => new FakeNetSocket() as unknown as net.Socket,
+    onTargetConnect: (info) => targetConnectEvents.push(info),
+  });
+
+  // Malicious ipOverride passed to connect() must still be blocked
+  const maliciousOverrideSock = new GuardedSocket('safe.example.com', 443);
+  await assert.rejects(() => maliciousOverrideSock.connect('127.0.0.1'), SsrfBlockedError);
+  assert.equal(connectCalls.length, 0);
+
+  // Mixed DNS response inside GuardedSocket.connect must be blocked before opening socket
+  const rebindSock = new GuardedSocket('rebind-later.example.com', 443);
+  await assert.rejects(() => rebindSock.connect(), SsrfBlockedError);
+  assert.equal(connectCalls.length, 0);
+
+  // Clean public DNS resolution pins exact inspected IP (93.184.216.34) into net.Socket.connect
+  const okSock = new GuardedSocket('safe.example.com', 443);
+  await okSock.connect();
+  assert.equal(connectCalls.length, 1);
+  assert.deepEqual(connectCalls[0], { host: '93.184.216.34', port: 443, family: 4 });
+  assert.deepEqual(targetConnectEvents, [
+    { hostname: 'safe.example.com', ip: '93.184.216.34', port: 443, family: 4 },
+  ]);
+  await okSock.close();
+});
+
+test('Separate proxy origin serves Scramjet/Controller/SW/libcurl, rejects untrusted parent origins, and cannot call main API', async () => {
+  clearObservedMainOrigins();
+
+  const appConfig = {
+    ...loadConfig(),
+    port: 3000,
+    mainAppOrigin: MAIN_ORIGIN,
+    scramjetProxyOrigin: PROXY_ORIGIN,
+    scramjetProxyPort: 3001,
+    vbrowserPlusEnabled: true,
+    wispTokenTtlMs: 60_000,
+  };
+
+  // Same-origin misconfiguration is rejected
+  const sameOriginCfg = {
+    ...appConfig,
+    scramjetProxyOrigin: MAIN_ORIGIN,
+  };
+  const mockReq = {
+    headers: { host: 'localhost:3000' },
+    socket: {},
+  } as unknown as http.IncomingMessage;
+  assert.equal(resolveScramjetProxyOrigin(mockReq, sameOriginCfg).available, false);
+  assert.equal(resolveScramjetProxyOrigin(mockReq, appConfig).proxyOrigin, PROXY_ORIGIN);
+
+  const remoteProxyReq = {
+    headers: { host: 'ais-dev-example.run.app', 'x-forwarded-proto': 'https' },
+    socket: {},
+  } as unknown as http.IncomingMessage;
+  const noOriginCfg = { ...appConfig, scramjetProxyOrigin: undefined, isProduction: false };
+  assert.equal(resolveScramjetProxyOrigin(remoteProxyReq, noOriginCfg).available, false);
+
+  assert.equal(
+    isProxyOriginRequest(
+      { headers: { host: 'localhost:3000', origin: PROXY_ORIGIN }, socket: {} } as unknown as http.IncomingMessage,
+      appConfig
+    ),
+    true
+  );
+
+  // 1. Test proxy-origin Express app directly
+  const proxyApp = createScramjetProxyApp(appConfig);
+  const { server: proxyServer, port: proxyPort } = await startHttpServer(proxyApp);
+
+  // 2. Test main-origin VBrowser+ API router
+  const tokenManager = new WispTokenManager({ secret: 'api-test-secret', ttlMs: 60_000 });
+  const mainApiApp = express();
+  mainApiApp.use('/', createVBrowserPlusRouter({ appConfig, tokenManager }));
+  const { server: mainServer, port: mainPort } = await startHttpServer(mainApiApp);
+
+  try {
+    // Proxy origin serves /sw.js, /scramjet/scramjet.js, /scramjet/scramjet.wasm, /controller/controller.api.js, /libcurl/index.mjs
+    const swRes = await fetch(`http://127.0.0.1:${proxyPort}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+    const swText = await swRes.text();
+    assert.match(swText, /controller\.sw\.js/);
+    assert.match(swText, /shouldRoute/);
+
+    const sjJsRes = await fetch(`http://127.0.0.1:${proxyPort}/scramjet/scramjet.js`);
+    assert.equal(sjJsRes.status, 200);
+    const sjWasmRes = await fetch(`http://127.0.0.1:${proxyPort}/scramjet/scramjet.wasm`);
+    assert.equal(sjWasmRes.status, 200);
+    assert.equal(sjWasmRes.headers.get('content-type'), 'application/wasm');
+
+    const ctrlRes = await fetch(`http://127.0.0.1:${proxyPort}/controller/controller.api.js`);
+    assert.equal(ctrlRes.status, 200);
+
+    const libcurlRes = await fetch(`http://127.0.0.1:${proxyPort}/libcurl/index.mjs`);
+    assert.equal(libcurlRes.status, 200);
+
+    // Frame allows configured MAIN_ORIGIN and sets strict frame-ancestors
+    const okFrameRes = await fetch(
+      `http://127.0.0.1:${proxyPort}/vbrowser-plus/frame?mainOrigin=${encodeURIComponent(MAIN_ORIGIN)}`
+    );
+    assert.equal(okFrameRes.status, 200);
+    const csp = okFrameRes.headers.get('content-security-policy') || '';
+    assert.match(csp, new RegExp(`frame-ancestors ${MAIN_ORIGIN}`));
+
+    // Frame rejects untrusted parent origin query param
+    const evilFrameRes = await fetch(
+      `http://127.0.0.1:${proxyPort}/vbrowser-plus/frame?mainOrigin=${encodeURIComponent('https://evil.example')}`
+    );
+    assert.equal(evilFrameRes.status, 403);
+
+    // Proxy origin never exposes /api/*
+    const apiOnProxyRes = await fetch(`http://127.0.0.1:${proxyPort}/api/vbrowser-plus/session`, {
+      method: 'POST',
+    });
+    assert.equal(apiOnProxyRes.status, 404);
+
+    // Main API rejects requests with Origin === PROXY_ORIGIN
+    const crossOriginSessionRes = await fetch(`http://127.0.0.1:${mainPort}/api/vbrowser-plus/session`, {
+      method: 'POST',
+      headers: {
+        Origin: PROXY_ORIGIN,
+      },
+    });
+    assert.equal(crossOriginSessionRes.status, 403);
+
+    // Main API succeeds from main origin
+    const sameOriginSessionRes = await fetch(`http://127.0.0.1:${mainPort}/api/vbrowser-plus/session`, {
+      method: 'POST',
+      headers: {
+        Host: `127.0.0.1:${mainPort}`,
+        Origin: `http://127.0.0.1:${mainPort}`,
+      },
+    });
+    assert.equal(sameOriginSessionRes.status, 200);
+    const sessionJson = (await sameOriginSessionRes.json()) as {
+      ok: boolean;
+      token: string;
+      wispUrl: string;
+      proxyOrigin: string;
+    };
+    assert.equal(sessionJson.ok, true);
+    assert.equal(sessionJson.proxyOrigin, PROXY_ORIGIN);
+    assert.ok(sessionJson.wispUrl.endsWith('/'));
+    assert.ok(tokenManager.verifyToken(sessionJson.token, PROXY_ORIGIN, { consumeUse: false }).valid);
+  } finally {
+    await closeHttpServer(proxyServer);
+    await closeHttpServer(mainServer);
+  }
+});

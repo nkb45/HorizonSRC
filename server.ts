@@ -16,12 +16,65 @@ import { createCryptoRouter } from './server/routes/cryptoRoutes.ts';
 import { createHeadlessRouter } from './server/routes/headlessRoutes.ts';
 import { createProxyRouter } from './server/routes/proxyRoutes.ts';
 import { createStateRouter } from './server/routes/stateRoutes.ts';
+import { createVBrowserPlusRouter } from './server/routes/vbrowserPlusRoutes.ts';
 import { logger } from './server/utils/logger.ts';
+import {
+  isProxyOriginHostMatch,
+  isProxyOriginRequest,
+} from './server/vbrowserPlus/originHelper.ts';
+import { createScramjetProxyApp } from './server/vbrowserPlus/scramjetProxyApp.ts';
+import { WispTokenManager } from './server/vbrowserPlus/wispAuth.ts';
+import { attachWispGateway } from './server/vbrowserPlus/wispGateway.ts';
 
-export async function createHorizonServer() {
+export interface HorizonServerDeps {
+  wispTokenManager?: WispTokenManager;
+  scramjetProxyApp?: express.Express;
+}
+
+export async function createHorizonServer(deps: HorizonServerDeps = {}) {
+  const wispTokenManager =
+    deps.wispTokenManager ??
+    new WispTokenManager({
+      secret: config.proxySecretKey,
+      ttlMs: config.wispTokenTtlMs,
+    });
+  const scramjetApp = deps.scramjetProxyApp ?? createScramjetProxyApp(config);
+
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+
+  // If the incoming Host matches SCRAMJET_PROXY_ORIGIN (e.g. Render multi-domain reverse proxy),
+  // dispatch strictly to the isolated Scramjet proxy app and never expose main-app /api/* routes.
+  app.use((req, res, next) => {
+    if (isProxyOriginHostMatch(req, config)) {
+      scramjetApp(req, res, next);
+      return;
+    }
+    next();
+  });
+
+  // Prevent the separate Scramjet proxy origin from calling any main-origin API or legacy proxy routes
+  app.use((req, res, next) => {
+    const isProtectedEndpoint =
+      req.path === '/api' ||
+      req.path.startsWith('/api/') ||
+      req.path.startsWith('/browser/') ||
+      req.path === '/proxy' ||
+      req.path === '/proxy/asset';
+
+    if (isProtectedEndpoint && isProxyOriginRequest(req, config)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Vary', 'Origin');
+      res.status(403).json({
+        ok: false,
+        code: 'PROXY_ORIGIN_FORBIDDEN',
+        error: 'Main API routes cannot be called from the Scramjet proxy origin.',
+      });
+      return;
+    }
+    next();
+  });
 
   // Optional strict HTTPS enforcement when REQUIRE_HTTPS=true in production
   app.use((req, res, next) => {
@@ -48,6 +101,7 @@ export async function createHorizonServer() {
   const tabsRepo = new TabsRepository(db);
 
   app.use('/api/crypto', createCryptoRouter());
+  app.use('/', createVBrowserPlusRouter({ appConfig: config, tokenManager: wispTokenManager }));
   app.use('/', createHeadlessRouter());
   app.use('/api', createStateRouter({ bookmarksRepo, historyRepo, tabsRepo }));
   app.use('/', createBrowserProxyRouter());
@@ -76,11 +130,24 @@ const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
 
 if (isMainModule) {
-  createHorizonServer()
+  const sharedWispTokenManager = new WispTokenManager({
+    secret: config.proxySecretKey,
+    ttlMs: config.wispTokenTtlMs,
+  });
+  const scramjetApp = createScramjetProxyApp(config);
+
+  createHorizonServer({
+    wispTokenManager: sharedWispTokenManager,
+    scramjetProxyApp: scramjetApp,
+  })
     .then((app) => {
       const server = http.createServer(app);
       attachWebSocketProxy(server);
       attachHeadlessWebSocket(server);
+      attachWispGateway(server, {
+        appConfig: config,
+        tokenManager: sharedWispTokenManager,
+      });
       registerHeadlessShutdownHooks();
       server.listen(config.port, '0.0.0.0', () => {
         logger.info('server.started', {
@@ -89,6 +156,26 @@ if (isMainModule) {
           requireHttps: config.requireHttps,
         });
       });
+
+      if (
+        config.vbrowserPlusEnabled &&
+        config.scramjetProxyPort > 0 &&
+        config.scramjetProxyPort !== config.port
+      ) {
+        const proxyServer = http.createServer(scramjetApp);
+        proxyServer.on('error', (err) => {
+          logger.error('scramjet_proxy.listen_failed', {
+            port: config.scramjetProxyPort,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+        proxyServer.listen(config.scramjetProxyPort, '0.0.0.0', () => {
+          logger.info('scramjet_proxy.started', {
+            port: config.scramjetProxyPort,
+            env: config.nodeEnv,
+          });
+        });
+      }
     })
     .catch((err) => {
       logger.error('server.boot_failed', { error: err });

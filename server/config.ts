@@ -42,6 +42,18 @@ export interface AppConfig {
   headlessMemoryLimitMb: number;
   headlessBlockHeavyMedia: boolean;
   headlessScreencastQuality: number;
+  vbrowserPlusEnabled: boolean;
+  mainAppOrigin: string | undefined;
+  scramjetProxyOrigin: string | undefined;
+  scramjetProxyPort: number;
+  wispMaxConnections: number;
+  wispMaxConnectionsPerIp: number;
+  wispMaxStreamsPerConn: number;
+  wispMaxStreamsPerHost: number;
+  wispTokenTtlMs: number;
+  wispTokenRateLimitPerMin: number;
+  wispUpgradeRateLimitPerMin: number;
+  wispIdleTimeoutMs: number;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -82,6 +94,17 @@ function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
   return parsed;
 }
 
+function parseOptionalOrigin(raw: string | undefined): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'obscura' | 'lightpanda' {
   const normalized = (raw || '').trim().toLowerCase();
   if (normalized === 'obscura') return 'obscura';
@@ -91,13 +114,14 @@ function parseHeadlessEngine(raw: string | undefined): 'chromium' | 'obscura' | 
 
 export function loadConfig(): AppConfig {
   const nodeEnv = process.env.NODE_ENV || 'development';
+  const isProduction = nodeEnv === 'production';
   const rawDbPath = process.env.SQLITE_PATH || './data/horizonsrc.db';
   const quality = parsePositiveInt(process.env.HEADLESS_SCREENCAST_QUALITY, 68);
 
   return {
     port: parsePositiveInt(process.env.PORT, 3000),
     nodeEnv,
-    isProduction: nodeEnv === 'production',
+    isProduction,
     requireHttps: process.env.REQUIRE_HTTPS === 'true',
     sqlitePath: rawDbPath === ':memory:' ? ':memory:' : path.resolve(process.cwd(), rawDbPath),
     proxyTimeoutMs: parsePositiveInt(process.env.PROXY_TIMEOUT_MS, 10_000),
@@ -133,6 +157,18 @@ export function loadConfig(): AppConfig {
     headlessMemoryLimitMb: parsePositiveInt(process.env.HEADLESS_MEMORY_LIMIT_MB, 1400),
     headlessBlockHeavyMedia: parseBoolean(process.env.HEADLESS_BLOCK_HEAVY_MEDIA, false),
     headlessScreencastQuality: Math.min(90, Math.max(30, quality)),
+    vbrowserPlusEnabled: parseBoolean(process.env.VBROWSER_PLUS_ENABLED, true),
+    mainAppOrigin: parseOptionalOrigin(process.env.MAIN_APP_ORIGIN),
+    scramjetProxyOrigin: parseOptionalOrigin(process.env.SCRAMJET_PROXY_ORIGIN),
+    scramjetProxyPort: parsePortOrZero(process.env.SCRAMJET_PROXY_PORT, isProduction ? 0 : 3001),
+    wispMaxConnections: parsePositiveInt(process.env.WISP_MAX_CONNECTIONS, 40),
+    wispMaxConnectionsPerIp: parsePositiveInt(process.env.WISP_MAX_CONNECTIONS_PER_IP, 8),
+    wispMaxStreamsPerConn: parsePositiveInt(process.env.WISP_MAX_STREAMS_PER_CONN, 48),
+    wispMaxStreamsPerHost: parsePositiveInt(process.env.WISP_MAX_STREAMS_PER_HOST, 16),
+    wispTokenTtlMs: parsePositiveInt(process.env.WISP_TOKEN_TTL_MS, 3 * 60 * 1000),
+    wispTokenRateLimitPerMin: parsePositiveInt(process.env.WISP_TOKEN_RATE_LIMIT_PER_MIN, 30),
+    wispUpgradeRateLimitPerMin: parsePositiveInt(process.env.WISP_UPGRADE_RATE_LIMIT_PER_MIN, 45),
+    wispIdleTimeoutMs: parsePositiveInt(process.env.WISP_IDLE_TIMEOUT_MS, 5 * 60 * 1000),
   };
 }
 

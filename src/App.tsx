@@ -33,8 +33,15 @@ import {
   setHeadlessBlockMedia,
   stopHeadlessEngine,
 } from './core/headlessClient';
+import type { VBrowserPlusHandle } from './components/VBrowserPlusViewport';
 import type { ProxyMode } from './core/types';
 import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
+import {
+  createVBrowserPlusSession,
+  getVBrowserPlusConfig,
+  type VBrowserPlusConfig,
+  type VBrowserPlusSession,
+} from './core/vbrowserPlusClient';
 import {
   createCustomWallpaperFromFile,
   HOME_WALLPAPERS,
@@ -95,6 +102,75 @@ export default function App() {
   const refreshVCookies = useCallback(async (sid: string) => {
     const info = await getBrowserSessionInfo(sid);
     if (info) setVCookieCount(info.cookieCount);
+  }, []);
+
+  // VBrowser+ (Scramjet separate-origin + Wisp) state
+  const [vpConfig, setVpConfig] = useState<VBrowserPlusConfig | null>(null);
+  const [vpSession, setVpSession] = useState<VBrowserPlusSession | null>(null);
+  const [vpInitializing, setVpInitializing] = useState<boolean>(false);
+  const [vpError, setVpError] = useState<string | null>(null);
+  const [vpCookieCount, setVpCookieCount] = useState<number>(0);
+  const [vpActivated, setVpActivated] = useState<boolean>(false);
+
+  const vpSessionRef = useRef<VBrowserPlusSession | null>(null);
+  vpSessionRef.current = vpSession;
+  const vpLastErrorRef = useRef<string | null>(null);
+  const vbpCommandRef = useRef<VBrowserPlusHandle | null>(null);
+  const pendingVpNavsRef = useRef<Array<{ tabId: string; url: string }>>([]);
+
+  const refreshVBrowserPlusConfig = useCallback(() => {
+    void getVBrowserPlusConfig().then((cfg) => {
+      if (cfg) {
+        setVpConfig(cfg);
+        if (!cfg.available && cfg.unavailableReason) {
+          vpLastErrorRef.current = cfg.unavailableReason;
+        }
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    refreshVBrowserPlusConfig();
+  }, [refreshVBrowserPlusConfig]);
+
+  const ensureVBrowserPlusSession = useCallback(
+    async (forceRefresh: boolean = false): Promise<VBrowserPlusSession | null> => {
+      const existing = vpSessionRef.current;
+      if (!forceRefresh && existing && existing.expiresAt - Date.now() > 25_000) {
+        return existing;
+      }
+      setVpInitializing(true);
+      setVpError(null);
+      vpLastErrorRef.current = null;
+      try {
+        const nextSession = await createVBrowserPlusSession();
+        vpSessionRef.current = nextSession;
+        setVpSession(nextSession);
+        setVpConfig((prev) =>
+          prev
+            ? { ...prev, available: true, proxyOrigin: nextSession.proxyOrigin, unavailableReason: null }
+            : prev
+        );
+        return nextSession;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'VBrowser+ session unavailable.';
+        vpLastErrorRef.current = msg;
+        setVpError(msg);
+        return null;
+      } finally {
+        setVpInitializing(false);
+      }
+    },
+    []
+  );
+
+  const flushPendingVbpNavs = useCallback(() => {
+    const handle = vbpCommandRef.current;
+    if (!handle || pendingVpNavsRef.current.length === 0) return;
+    const queued = pendingVpNavsRef.current.splice(0, pendingVpNavsRef.current.length);
+    for (const item of queued) {
+      handle.navigate(item.tabId, item.url);
+    }
   }, []);
 
   // Independent Headless sessions per engine (Chromium & Obscura can run concurrently)
@@ -453,6 +529,36 @@ export default function App() {
         return;
       }
 
+      if (activeMode === 'browser_plus') {
+        setVpError(null);
+        browser.applyExternalTabState(tabId, { isLoading: true, error: null });
+        const sessionInfo = await ensureVBrowserPlusSession(false);
+        if (!sessionInfo) {
+          browser.applyExternalTabError(
+            tabId,
+            vpLastErrorRef.current || 'VBrowser+ session unavailable.'
+          );
+          return;
+        }
+        setVpActivated(true);
+        browser.applyExternalNavigation(
+          tabId,
+          validation.normalizedUrl,
+          `vbrowser-plus:${tabId}`,
+          'browser_plus',
+          {
+            pushHistory: options.pushHistory,
+            nextHistoryIndex: options.nextHistoryIndex,
+          }
+        );
+        if (vbpCommandRef.current) {
+          vbpCommandRef.current.navigate(tabId, validation.normalizedUrl);
+        } else {
+          pendingVpNavsRef.current.push({ tabId, url: validation.normalizedUrl });
+        }
+        return;
+      }
+
       let sid = vSessionIdRef.current;
       if (!sid) {
         sid = await initVBrowserSession();
@@ -481,7 +587,15 @@ export default function App() {
         );
       }
     },
-    [browser, ensureHeadlessSession, ensureHeadlessTabFor, initVBrowserSession, mode]
+    [
+      browser,
+      clearEngineSessionState,
+      ensureHeadlessSession,
+      ensureHeadlessTabFor,
+      ensureVBrowserPlusSession,
+      initVBrowserSession,
+      mode,
+    ]
   );
 
   const navigateUnifiedRef = useRef(navigateUnified);
@@ -562,6 +676,9 @@ export default function App() {
       const target = browser.tabs.find((t) => t.id === tabId);
       if (target?.proxyMode) {
         setMode(target.proxyMode);
+        if (target.proxyMode === 'browser_plus') {
+          vbpCommandRef.current?.selectTab(tabId);
+        }
       }
       const tabEngine = headlessTabEnginesRef.current[tabId];
       if (tabEngine) {
@@ -582,6 +699,13 @@ export default function App() {
       setMode(nextMode);
       if (nextMode === 'html' && browser.session.status === 'error') {
         browser.triggerKeyExchange();
+      } else if (nextMode === 'browser_plus') {
+        refreshVBrowserPlusConfig();
+        if (vpConfig && !vpConfig.available && vpConfig.unavailableReason) {
+          setVpError(vpConfig.unavailableReason);
+        } else {
+          setVpError(null);
+        }
       } else if (nextMode === 'headless') {
         refreshHeadlessStatus();
       } else if (activeTab.proxyMode === 'headless' || headlessTabMapRef.current[activeTab.id]) {
@@ -604,6 +728,8 @@ export default function App() {
       closeOrReleaseHeadlessTab,
       navigateUnified,
       refreshHeadlessStatus,
+      refreshVBrowserPlusConfig,
+      vpConfig,
     ]
   );
 
@@ -641,6 +767,14 @@ export default function App() {
       void runHeadlessHistoryAction(activeTab.id, 'back');
       return;
     }
+    if (activeTab.proxyMode === 'browser_plus') {
+      if (activeTab.historyIndex <= 0) return;
+      const nextIdx = activeTab.historyIndex - 1;
+      const fallbackUrl = activeTab.historyStack[nextIdx];
+      browser.applyExternalTabState(activeTab.id, { isLoading: true, error: null });
+      vbpCommandRef.current?.back(activeTab.id, fallbackUrl);
+      return;
+    }
     if (activeTab.historyIndex <= 0) return;
     const nextIdx = activeTab.historyIndex - 1;
     const targetUrl = activeTab.historyStack[nextIdx];
@@ -650,11 +784,24 @@ export default function App() {
       pushHistory: false,
       nextHistoryIndex: nextIdx,
     });
-  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
+  }, [activeTab, browser, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleGoForward = useCallback(() => {
     if (activeTab.proxyMode === 'headless') {
       void runHeadlessHistoryAction(activeTab.id, 'forward');
+      return;
+    }
+    if (activeTab.proxyMode === 'browser_plus') {
+      if (
+        activeTab.historyIndex < 0 ||
+        activeTab.historyIndex >= activeTab.historyStack.length - 1
+      ) {
+        return;
+      }
+      const nextIdx = activeTab.historyIndex + 1;
+      const fallbackUrl = activeTab.historyStack[nextIdx];
+      browser.applyExternalTabState(activeTab.id, { isLoading: true, error: null });
+      vbpCommandRef.current?.forward(activeTab.id, fallbackUrl);
       return;
     }
     if (
@@ -671,12 +818,17 @@ export default function App() {
       pushHistory: false,
       nextHistoryIndex: nextIdx,
     });
-  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
+  }, [activeTab, browser, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleReload = useCallback(() => {
     if (!activeTab.currentUrl) return;
     if (activeTab.proxyMode === 'headless') {
       void runHeadlessHistoryAction(activeTab.id, 'reload');
+      return;
+    }
+    if (activeTab.proxyMode === 'browser_plus') {
+      browser.applyExternalTabState(activeTab.id, { isLoading: true, error: null });
+      vbpCommandRef.current?.reload(activeTab.id, activeTab.currentUrl);
       return;
     }
     const targetMode = activeTab.proxyMode ?? mode;
@@ -685,11 +837,12 @@ export default function App() {
       pushHistory: false,
       cacheBuster: Date.now(),
     });
-  }, [activeTab, mode, navigateUnified, runHeadlessHistoryAction]);
+  }, [activeTab, browser, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
       closeOrReleaseHeadlessTab(tabId);
+      vbpCommandRef.current?.closeTab(tabId);
       browser.closeTab(tabId);
     },
     [browser, closeOrReleaseHeadlessTab]
@@ -697,6 +850,7 @@ export default function App() {
 
   const handleGoHome = useCallback(() => {
     closeOrReleaseHeadlessTab(activeTab.id);
+    vbpCommandRef.current?.closeTab(activeTab.id);
     browser.resetTabHome(activeTab.id);
   }, [activeTab.id, browser, closeOrReleaseHeadlessTab]);
 
@@ -705,6 +859,11 @@ export default function App() {
       if (!hSessionId) return;
       const ok = await clearHeadlessCookies(hSessionId);
       if (ok) setHCookieCount(0);
+      return;
+    }
+    if (mode === 'browser_plus') {
+      vbpCommandRef.current?.clearCookies();
+      setVpCookieCount(0);
       return;
     }
     if (!vSessionId) return;
@@ -956,9 +1115,57 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeTab.currentUrl, activeTab.id, browser, handleCloseTab, handleReload]);
 
+  const handleVbpStateUpdate = useCallback(
+    (
+      tabId: string,
+      patch: {
+        url?: string;
+        title?: string;
+        isLoading?: boolean;
+        pushHistory?: boolean;
+        cookieCount?: number;
+      }
+    ) => {
+      if (typeof patch.cookieCount === 'number') {
+        setVpCookieCount(patch.cookieCount);
+      }
+      browser.applyExternalTabState(tabId, {
+        title: patch.title,
+        displayUrl: patch.url,
+        isLoading: patch.isLoading,
+        pushHistory: patch.pushHistory,
+      });
+    },
+    [browser]
+  );
+
+  const handleVbpRequestTokenRefresh = useCallback(() => {
+    void ensureVBrowserPlusSession(true).then((next) => {
+      if (next) {
+        vbpCommandRef.current?.refreshToken(next.wispUrl, next.expiresAt);
+      }
+    });
+  }, [ensureVBrowserPlusSession]);
+
+  const handleVbpError = useCallback(
+    (tabId: string | undefined, message: string) => {
+      if (tabId) {
+        browser.applyExternalTabError(tabId, message);
+      } else {
+        setVpError(message);
+        if (activeTab.proxyMode === 'browser_plus') {
+          browser.applyExternalTabError(activeTab.id, message);
+        }
+      }
+    },
+    [activeTab.id, activeTab.proxyMode, browser]
+  );
+
   const handleDismissSessionError = useCallback(() => {
     if (mode === 'browser') {
       setVError(null);
+    } else if (mode === 'browser_plus') {
+      setVpError(null);
     } else if (mode === 'headless') {
       setHError(null);
     } else {
@@ -971,7 +1178,9 @@ export default function App() {
       ? browser.session.status === 'ready'
       : mode === 'headless'
         ? !hInitializing
-        : !vInitializing;
+        : mode === 'browser_plus'
+          ? !vpInitializing && (vpConfig ? vpConfig.available : true)
+          : !vInitializing;
   const sessionError =
     mode === 'html'
       ? browser.session.status === 'error'
@@ -979,7 +1188,9 @@ export default function App() {
         : null
       : mode === 'headless'
         ? hError
-        : vError;
+        : mode === 'browser_plus'
+          ? vpError || (vpConfig && !vpConfig.available ? vpConfig.unavailableReason : null)
+          : vError;
   const statusMessage =
     mode === 'html' && browser.session.status !== 'ready'
       ? browser.session.status === 'error'
@@ -987,14 +1198,23 @@ export default function App() {
         : 'Connecting...'
       : mode === 'browser' && vInitializing
         ? 'Connecting...'
+      : mode === 'browser_plus' && vpInitializing
+        ? 'Initializing VBrowser+ runtime...'
       : mode === 'headless' && hInitializing
         ? `Launching ${getHeadlessEngineLabel(hEngine)}...`
         : null;
-  const activeCookieCount = mode === 'headless' ? hCookieCount : vCookieCount;
+  const activeCookieCount =
+    mode === 'headless'
+      ? hCookieCount
+      : mode === 'browser_plus'
+        ? vpCookieCount
+        : vCookieCount;
   const activeCanClearCookies =
     mode === 'headless'
       ? Boolean(hSessionId && hCookieCount > 0)
-      : Boolean(vSessionId && vCookieCount > 0);
+      : mode === 'browser_plus'
+        ? Boolean(vpActivated && vpCookieCount > 0)
+        : Boolean(vSessionId && vCookieCount > 0);
   const effectiveCanGoBack =
     activeTab.proxyMode === 'headless'
       ? Boolean(headlessNavHistory[activeTab.id]?.canGoBack)
@@ -1146,7 +1366,10 @@ export default function App() {
             saveHeadlessRenderMode(nextMode);
           }}
           onStopHeadlessEngine={(engine) => void handleStopHeadlessEngine(engine)}
-          onSettingsOpen={refreshHeadlessStatus}
+          onSettingsOpen={() => {
+            refreshHeadlessStatus();
+            refreshVBrowserPlusConfig();
+          }}
           headlessBlockMedia={hBlockMedia}
           onToggleHeadlessBlockMedia={(enabled) => void handleToggleHeadlessBlockMedia(enabled)}
           wallpapers={allWallpapers}
@@ -1154,6 +1377,7 @@ export default function App() {
           onSelectWallpaper={handleSelectWallpaper}
           onUploadWallpaper={handleUploadWallpaper}
           onDeleteCustomWallpaper={handleDeleteCustomWallpaper}
+          vbrowserPlusConfig={vpConfig}
         />
 
         <div className="flex flex-1 flex-col overflow-hidden">
@@ -1190,6 +1414,16 @@ export default function App() {
               saveHeadlessRenderMode(nextMode);
             }}
             onHeadlessError={handleHeadlessError}
+            vbrowserPlusConfig={vpConfig}
+            vbrowserPlusSession={vpSession}
+            vbrowserPlusActivated={vpActivated}
+            vbrowserPlusCommandRef={vbpCommandRef}
+            onVbpMounted={flushPendingVbpNavs}
+            onVbpReady={(count) => setVpCookieCount(count)}
+            onVbpStateUpdate={handleVbpStateUpdate}
+            onVbpRequestTokenRefresh={handleVbpRequestTokenRefresh}
+            onVbpCookiesCleared={() => setVpCookieCount(0)}
+            onVbpError={handleVbpError}
           />
         </div>
       </div>

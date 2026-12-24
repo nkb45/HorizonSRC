@@ -17,6 +17,11 @@
     "test": "tsx --test server/__tests__/*.test.ts src/core/*.test.ts src/core/__tests__/*.test.ts"
   },
   "dependencies": {
+    "@mercuryworkshop/libcurl-transport": "2.0.6",
+    "@mercuryworkshop/proxy-transports": "1.0.2",
+    "@mercuryworkshop/scramjet": "2.1.0",
+    "@mercuryworkshop/scramjet-controller": "0.1.0",
+    "@mercuryworkshop/wisp-js": "0.5.4",
     "@tailwindcss/vite": "^4.3.3",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",

@@ -1,5 +1,5 @@
 import { AlertCircle, CornerDownLeft, Github, X } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, type MutableRefObject, useEffect, useState } from 'react';
 import {
   getHeadlessEngineLabel,
   type HeadlessEngineId,
@@ -16,8 +16,10 @@ import {
   HOME_PROMPT_SAMPLES,
   stepTypewriter,
 } from '../core/typewriterPrompt';
+import type { VBrowserPlusConfig, VBrowserPlusSession } from '../core/vbrowserPlusClient';
 import { HeadlessDomViewport } from './HeadlessDomViewport';
 import { HeadlessViewport } from './HeadlessViewport';
+import { type VBrowserPlusHandle, VBrowserPlusViewport } from './VBrowserPlusViewport';
 
 interface ProxyViewportProps {
   tabs: BrowserTab[];
@@ -54,6 +56,25 @@ interface ProxyViewportProps {
   onSwitchRenderMode?: (mode: HeadlessRenderMode) => void;
   onHeadlessNavStart?: (unifiedTabId: string) => void;
   onHeadlessError?: (unifiedTabId: string, message: string) => void;
+  vbrowserPlusConfig?: VBrowserPlusConfig | null;
+  vbrowserPlusSession?: VBrowserPlusSession | null;
+  vbrowserPlusActivated?: boolean;
+  vbrowserPlusCommandRef?: MutableRefObject<VBrowserPlusHandle | null>;
+  onVbpMounted?: () => void;
+  onVbpReady?: (cookieCount: number) => void;
+  onVbpStateUpdate?: (
+    tabId: string,
+    patch: {
+      url?: string;
+      title?: string;
+      isLoading?: boolean;
+      pushHistory?: boolean;
+      cookieCount?: number;
+    }
+  ) => void;
+  onVbpRequestTokenRefresh?: () => void;
+  onVbpCookiesCleared?: () => void;
+  onVbpError?: (tabId: string | undefined, message: string) => void;
 }
 
 const LOGO_SRC = '/assets/aistudio/1000001548-Photoroom_54767667.png';
@@ -88,6 +109,16 @@ export function ProxyViewport({
   onSwitchRenderMode,
   onHeadlessNavStart,
   onHeadlessError,
+  vbrowserPlusConfig = null,
+  vbrowserPlusSession = null,
+  vbrowserPlusActivated = false,
+  vbrowserPlusCommandRef,
+  onVbpMounted,
+  onVbpReady,
+  onVbpStateUpdate,
+  onVbpRequestTokenRefresh,
+  onVbpCookiesCleared,
+  onVbpError,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
   const [isHomeFocused, setIsHomeFocused] = useState(false);
@@ -256,14 +287,29 @@ export function ProxyViewport({
               return (
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-0.5 text-[11px]">
                   <div role="group" aria-label="Home proxy mode" className="flex items-center gap-2.5">
-                    {(['browser', 'headless', 'html'] as const).map((m) => {
+                    {(['browser', 'browser_plus', 'headless', 'html'] as const).map((m) => {
                       const active = mode === m;
-                      const label = m === 'browser' ? 'VBrowser' : m === 'headless' ? 'Headless' : 'HTML';
+                      const label =
+                        m === 'browser'
+                          ? 'VBrowser'
+                          : m === 'browser_plus'
+                            ? 'VBrowser+'
+                            : m === 'headless'
+                              ? 'Headless'
+                              : 'HTML';
+                      const vbpDisabledNotice =
+                        m === 'browser_plus' &&
+                        vbrowserPlusConfig &&
+                        !vbrowserPlusConfig.available &&
+                        vbrowserPlusConfig.unavailableReason
+                          ? vbrowserPlusConfig.unavailableReason
+                          : undefined;
                       return (
                         <button
                           key={m}
                           type="button"
                           aria-pressed={active}
+                          title={vbpDisabledNotice || label}
                           onClick={() => onModeChange(m)}
                           className={`cursor-pointer bg-transparent p-0 text-[11px] [text-shadow:0_1px_6px_rgba(0,0,0,0.92)] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 ${
                             active
@@ -459,6 +505,10 @@ export function ProxyViewport({
           );
         }
 
+        if (tab.proxyMode === 'browser_plus') {
+          return null;
+        }
+
         return (
           <iframe
             key={tab.id}
@@ -473,6 +523,28 @@ export function ProxyViewport({
           />
         );
       })}
+
+      {vbrowserPlusActivated &&
+        vbrowserPlusSession &&
+        vbrowserPlusCommandRef &&
+        onVbpStateUpdate &&
+        onVbpRequestTokenRefresh &&
+        onVbpError && (
+          <VBrowserPlusViewport
+            isVisible={!isHomeScreenVisible && activeTab.proxyMode === 'browser_plus'}
+            activeTabId={activeTab.id}
+            proxyOrigin={vbrowserPlusSession.proxyOrigin}
+            wispUrl={vbrowserPlusSession.wispUrl}
+            tokenExpiresAt={vbrowserPlusSession.expiresAt}
+            commandRef={vbrowserPlusCommandRef}
+            onMounted={onVbpMounted}
+            onReady={onVbpReady}
+            onStateUpdate={onVbpStateUpdate}
+            onRequestTokenRefresh={onVbpRequestTokenRefresh}
+            onCookiesCleared={onVbpCookiesCleared}
+            onError={onVbpError}
+          />
+        )}
     </main>
   );
 }

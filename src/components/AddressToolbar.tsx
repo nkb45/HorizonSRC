@@ -13,6 +13,7 @@ import {
   type HeadlessStatusSnapshot,
 } from '../core/headlessClient';
 import type { ProxyMode, SessionState } from '../core/types';
+import type { VBrowserPlusConfig } from '../core/vbrowserPlusClient';
 import type { HomeWallpaper } from '../core/wallpapers';
 import { SettingsPopover } from './SettingsPopover';
 
@@ -51,6 +52,7 @@ interface AddressToolbarProps {
   onSelectWallpaper?: (id: string) => void;
   onUploadWallpaper?: (file: File) => Promise<void> | void;
   onDeleteCustomWallpaper?: (id: string) => void;
+  vbrowserPlusConfig?: VBrowserPlusConfig | null;
 }
 
 const iconButtonClass =
@@ -91,6 +93,7 @@ export function AddressToolbar({
   onSelectWallpaper,
   onUploadWallpaper,
   onDeleteCustomWallpaper,
+  vbrowserPlusConfig,
 }: AddressToolbarProps) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -101,13 +104,15 @@ export function AddressToolbar({
   const sessionTitle =
     mode === 'headless'
       ? `Headless ${engineLabel} isolated session`
-      : mode === 'browser'
-        ? 'VBrowser isolated encrypted session'
-        : session.status === 'ready'
-          ? 'HTML encrypted session — click to rotate key'
-          : session.status === 'error'
-            ? session.error || 'Connection error — click to retry'
-            : 'Connecting...';
+      : mode === 'browser_plus'
+        ? 'VBrowser+ Scramjet separate-origin session'
+        : mode === 'browser'
+          ? 'VBrowser isolated encrypted session'
+          : session.status === 'ready'
+            ? 'HTML encrypted session — click to rotate key'
+            : session.status === 'error'
+              ? session.error || 'Connection error — click to retry'
+              : 'Connecting...';
 
   const urlBarFocusClass = 'focus-within:border-white/40 focus-within:bg-black/50';
 
@@ -229,6 +234,7 @@ export function AddressToolbar({
         onSelectWallpaper={onSelectWallpaper}
         onUploadWallpaper={onUploadWallpaper}
         onDeleteCustomWallpaper={onDeleteCustomWallpaper}
+        vbrowserPlusConfig={vbrowserPlusConfig}
       />
 
       {isLoading && (
