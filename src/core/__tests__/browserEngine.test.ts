@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createEmptyTab, tabsReducer } from '../browserEngine.ts';
-import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from '../urlUtils.ts';
+import {
+  buildSearchUrl,
+  normalizeAndValidateClientUrl,
+  parseSearchUrl,
+  resolveInputToUrlOrSearch,
+} from '../urlUtils.ts';
 
 test('normalizeAndValidateClientUrl normalizes domains and blocks unsafe protocols/local hosts', () => {
   const ok1 = normalizeAndValidateClientUrl('example.com/test');
@@ -111,7 +116,7 @@ test('tabsReducer supports unified proxy mode switching, URL display updates, an
   assert.equal(state.tabs[0].proxyMode, undefined);
 });
 
-test('resolveInputToUrlOrSearch routes non-URLs to Yahoo! Japan Search while keeping URLs and blocks intact', () => {
+test('resolveInputToUrlOrSearch routes non-URLs to internal SearXNG search URLs while keeping URLs and blocks intact', () => {
   const domain = resolveInputToUrlOrSearch('example.com/path');
   assert.deepEqual(domain, { ok: true, normalizedUrl: 'https://example.com/path' });
 
@@ -121,13 +126,31 @@ test('resolveInputToUrlOrSearch routes non-URLs to Yahoo! Japan Search while kee
   const singleWord = resolveInputToUrlOrSearch('weather');
   assert.deepEqual(singleWord, {
     ok: true,
-    normalizedUrl: 'https://search.yahoo.co.jp/search?p=weather',
+    normalizedUrl: buildSearchUrl('weather'),
+    isSearch: true,
+    query: 'weather',
   });
 
   const multiWord = resolveInputToUrlOrSearch('東京 天気');
   assert.deepEqual(multiWord, {
     ok: true,
-    normalizedUrl: `https://search.yahoo.co.jp/search?p=${encodeURIComponent('東京 天気')}`,
+    normalizedUrl: buildSearchUrl('東京 天気'),
+    isSearch: true,
+    query: '東京 天気',
+  });
+  assert.deepEqual(parseSearchUrl(multiWord.ok ? multiWord.normalizedUrl : ''), {
+    query: '東京 天気',
+    page: 1,
+    category: 'general',
+    lang: 'auto',
+  });
+
+  const page2News = buildSearchUrl('AI', { page: 2, category: 'news', lang: 'en' });
+  assert.deepEqual(parseSearchUrl(page2News), {
+    query: 'AI',
+    page: 2,
+    category: 'news',
+    lang: 'en',
   });
 
   const badJs = resolveInputToUrlOrSearch('javascript:alert(1)');

@@ -36,6 +36,8 @@ export type TabsAction =
       targetUrl: string;
       proxySrc: string;
       proxyMode?: ProxyMode;
+      title?: string;
+      urlInput?: string;
       pushHistory: boolean;
       nextHistoryIndex?: number;
     }
@@ -140,7 +142,8 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
 
           return {
             ...t,
-            urlInput: action.targetUrl,
+            title: action.title ?? t.title,
+            urlInput: action.urlInput ?? action.targetUrl,
             currentUrl: action.targetUrl,
             proxySrc: action.proxySrc,
             proxyMode: action.proxyMode ?? t.proxyMode,
@@ -767,12 +770,13 @@ export function useHorizonBrowser() {
   }, [activeTab, navigateTab]);
 
   const createNewTab = useCallback(
-    (initialUrl?: string) => {
+    (initialUrl?: string): string => {
       const id = generateTabId();
       dispatch({ type: 'CREATE_TAB', id, initialUrl });
       if (initialUrl) {
         void navigateTab(id, initialUrl, { pushHistory: true });
       }
+      return id;
     },
     [navigateTab]
   );
@@ -833,7 +837,12 @@ export function useHorizonBrowser() {
       targetUrl: string,
       proxySrc: string,
       proxyMode: ProxyMode,
-      options: { pushHistory?: boolean; nextHistoryIndex?: number } = {}
+      options: {
+        pushHistory?: boolean;
+        nextHistoryIndex?: number;
+        title?: string;
+        urlInput?: string;
+      } = {}
     ) => {
       dispatch({
         type: 'START_NAVIGATION',
@@ -841,6 +850,8 @@ export function useHorizonBrowser() {
         targetUrl,
         proxySrc,
         proxyMode,
+        title: options.title,
+        urlInput: options.urlInput,
         pushHistory: options.pushHistory ?? true,
         nextHistoryIndex: options.nextHistoryIndex,
       });

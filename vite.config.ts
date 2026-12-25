@@ -45,6 +45,7 @@ export default defineConfig(() => {
       // Allow disabling HMR and file watching via DISABLE_HMR=true to reduce CPU usage
       // and avoid reload flicker during automated edits.
       hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

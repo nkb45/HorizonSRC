@@ -1,4 +1,4 @@
-import { Loader2, Plus, X } from 'lucide-react';
+import { Loader2, Plus, Search, X } from 'lucide-react';
 import type { HeadlessRenderMode } from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
 
@@ -69,11 +69,18 @@ export function TabStrip({
                   : 'mb-[1.5px] h-[19px] rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
-              <span
-                className={`mr-1.5 h-[7px] w-[7px] shrink-0 rounded-full ${indicator.dotClass}`}
-                title={indicator.label}
-                aria-hidden="true"
-              />
+              {tab.proxySrc === 'search' ? (
+                <Search
+                  className="mr-1.5 h-[9px] w-[9px] shrink-0 text-sky-300"
+                  aria-hidden="true"
+                />
+              ) : (
+                <span
+                  className={`mr-1.5 h-[7px] w-[7px] shrink-0 rounded-full ${indicator.dotClass}`}
+                  title={indicator.label}
+                  aria-hidden="true"
+                />
+              )}
               {tab.isLoading && (
                 <Loader2
                   aria-hidden="true"

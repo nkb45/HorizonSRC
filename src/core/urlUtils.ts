@@ -75,7 +75,63 @@ export function normalizeAndValidateClientUrl(
   return { ok: true, normalizedUrl: parsed.toString() };
 }
 
-export const YAHOO_SEARCH_PREFIX = 'https://search.yahoo.co.jp/search?p=';
+export interface ClientSearchResolutionResult {
+  ok: true;
+  normalizedUrl: string;
+  isSearch: true;
+  query: string;
+}
+
+export const SEARCH_URL_PREFIX = 'horizon://search';
+
+export type SearchUrlCategory = 'general' | 'news';
+export type SearchUrlLang = 'auto' | 'ja' | 'en';
+
+export interface ParsedSearchUrl {
+  query: string;
+  page: number;
+  category: SearchUrlCategory;
+  lang: SearchUrlLang;
+}
+
+export function buildSearchUrl(
+  query: string,
+  opts: { page?: number; category?: SearchUrlCategory; lang?: SearchUrlLang } = {}
+): string {
+  const params = new URLSearchParams();
+  params.set('q', query.trim());
+  if (opts.page && opts.page > 1) {
+    params.set('page', String(Math.min(10, Math.max(1, Math.floor(opts.page)))));
+  }
+  if (opts.category && opts.category !== 'general') {
+    params.set('category', opts.category);
+  }
+  if (opts.lang && opts.lang !== 'auto') {
+    params.set('lang', opts.lang);
+  }
+  return `${SEARCH_URL_PREFIX}?${params.toString()}`;
+}
+
+export function isSearchUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return raw.startsWith(`${SEARCH_URL_PREFIX}?`) || raw === SEARCH_URL_PREFIX;
+}
+
+export function parseSearchUrl(raw: string | null | undefined): ParsedSearchUrl | null {
+  if (!raw || !isSearchUrl(raw)) return null;
+  const qIndex = raw.indexOf('?');
+  const search = qIndex >= 0 ? raw.slice(qIndex + 1) : '';
+  const params = new URLSearchParams(search);
+  const query = (params.get('q') || '').replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!query) return null;
+  const rawPage = Number.parseInt(params.get('page') || '1', 10);
+  const page = Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= 10 ? rawPage : 1;
+  const rawCategory = (params.get('category') || 'general').toLowerCase();
+  const category: SearchUrlCategory = rawCategory === 'news' ? 'news' : 'general';
+  const rawLang = (params.get('lang') || 'auto').toLowerCase();
+  const lang: SearchUrlLang = rawLang === 'en' || rawLang === 'ja' ? rawLang : 'auto';
+  return { query, page, category, lang };
+}
 
 function isBlockedHostCandidate(hostPort: string): boolean {
   const host = hostPort
@@ -129,7 +185,7 @@ function looksLikeUrl(trimmed: string): boolean {
 
 export function resolveInputToUrlOrSearch(
   rawInput: string
-): ClientUrlValidationResult | ClientUrlValidationError {
+): (ClientUrlValidationResult & { isSearch?: false }) | ClientSearchResolutionResult | ClientUrlValidationError {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: false, reason: 'Enter a URL or search query.' };
@@ -137,6 +193,19 @@ export function resolveInputToUrlOrSearch(
 
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     return { ok: false, reason: 'Invalid characters.' };
+  }
+
+  if (isSearchUrl(trimmed)) {
+    const parsed = parseSearchUrl(trimmed);
+    if (!parsed) {
+      return { ok: false, reason: 'Enter a search query.' };
+    }
+    return {
+      ok: true,
+      normalizedUrl: buildSearchUrl(parsed.query, parsed),
+      isSearch: true,
+      query: parsed.query,
+    };
   }
 
   const lower = trimmed.toLowerCase();
@@ -158,6 +227,10 @@ export function resolveInputToUrlOrSearch(
     return normalizeAndValidateClientUrl(trimmed);
   }
 
-  const searchUrl = `${YAHOO_SEARCH_PREFIX}${encodeURIComponent(trimmed)}`;
-  return normalizeAndValidateClientUrl(searchUrl);
+  return {
+    ok: true,
+    normalizedUrl: buildSearchUrl(trimmed),
+    isSearch: true,
+    query: trimmed,
+  };
 }

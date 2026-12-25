@@ -15,6 +15,7 @@ import { createBrowserProxyRouter } from './server/routes/browserProxyRoutes.ts'
 import { createCryptoRouter } from './server/routes/cryptoRoutes.ts';
 import { createHeadlessRouter } from './server/routes/headlessRoutes.ts';
 import { createProxyRouter } from './server/routes/proxyRoutes.ts';
+import { createSearchRouter } from './server/routes/searchRoutes.ts';
 import { createStateRouter } from './server/routes/stateRoutes.ts';
 import { createVBrowserPlusRouter } from './server/routes/vbrowserPlusRoutes.ts';
 import { logger } from './server/utils/logger.ts';
@@ -104,6 +105,7 @@ export async function createHorizonServer(deps: HorizonServerDeps = {}) {
   const tabsRepo = new TabsRepository(db);
 
   app.use('/api/crypto', createCryptoRouter());
+  app.use('/api/search', createSearchRouter({ appConfig: config }));
   app.use('/', createVBrowserPlusRouter({ appConfig: config, tokenManager: wispTokenManager }));
   if (config.vbrowserPlusEnabled && config.vbrowserPlusAllowSameOrigin) {
     app.use('/', createScramjetRuntimeRouter(config, wispTokenManager));
@@ -155,6 +157,13 @@ if (isMainModule) {
         tokenManager: sharedWispTokenManager,
       });
       registerHeadlessShutdownHooks();
+      server.on('error', (err) => {
+        logger.error('server.listen_failed', {
+          port: config.port,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        process.exit(1);
+      });
       server.listen(config.port, '0.0.0.0', () => {
         logger.info('server.started', {
           port: config.port,
@@ -163,12 +172,13 @@ if (isMainModule) {
         });
       });
 
+      let proxyServer: http.Server | null = null;
       if (
         config.vbrowserPlusEnabled &&
         config.scramjetProxyPort > 0 &&
         config.scramjetProxyPort !== config.port
       ) {
-        const proxyServer = http.createServer(scramjetApp);
+        proxyServer = http.createServer(scramjetApp);
         proxyServer.on('error', (err) => {
           logger.error('scramjet_proxy.listen_failed', {
             port: config.scramjetProxyPort,
@@ -182,6 +192,21 @@ if (isMainModule) {
           });
         });
       }
+
+      let closing = false;
+      const closeOnSignal = () => {
+        if (closing) return;
+        closing = true;
+        const forceTimer = setTimeout(() => process.exit(0), 2000);
+        forceTimer.unref();
+        proxyServer?.close();
+        server.close(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        });
+      };
+      process.once('SIGTERM', closeOnSignal);
+      process.once('SIGINT', closeOnSignal);
     })
     .catch((err) => {
       logger.error('server.boot_failed', { error: err });

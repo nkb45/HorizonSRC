@@ -47,7 +47,12 @@ import {
   updateLatestHistoryTitle,
 } from './core/libraryDb';
 import type { BookmarkItem, HistoryItem, ProxyMode } from './core/types';
-import { normalizeAndValidateClientUrl, resolveInputToUrlOrSearch } from './core/urlUtils';
+import {
+  isSearchUrl,
+  normalizeAndValidateClientUrl,
+  parseSearchUrl,
+  resolveInputToUrlOrSearch,
+} from './core/urlUtils';
 import {
   createVBrowserPlusSession,
   getVBrowserPlusConfig,
@@ -454,6 +459,8 @@ export default function App() {
     []
   );
 
+  const [searchReloadKeys, setSearchReloadKeys] = useState<Record<string, number>>({});
+
   const navigateUnified = useCallback(
     async (
       tabId: string,
@@ -467,6 +474,30 @@ export default function App() {
       } = {}
     ) => {
       const activeMode = options.targetMode ?? mode;
+
+      if (isSearchUrl(rawUrl)) {
+        const parsed = parseSearchUrl(rawUrl);
+        if (!parsed) {
+          browser.applyExternalTabError(tabId, '検索キーワードを入力してください。');
+          return;
+        }
+        if (headlessTabMapRef.current[tabId]) {
+          closeOrReleaseHeadlessTab(tabId);
+        }
+        browser.applyExternalNavigation(tabId, rawUrl, 'search', activeMode, {
+          pushHistory: options.pushHistory ?? true,
+          nextHistoryIndex: options.nextHistoryIndex,
+          title: parsed.query,
+          urlInput: parsed.query,
+        });
+        if (options.cacheBuster) {
+          setSearchReloadKeys((prev) => ({
+            ...prev,
+            [tabId]: (prev[tabId] ?? 0) + 1,
+          }));
+        }
+        return;
+      }
 
       if (activeMode === 'html') {
         await browser.navigateTab(tabId, rawUrl, {
@@ -602,6 +633,7 @@ export default function App() {
     [
       browser,
       clearEngineSessionState,
+      closeOrReleaseHeadlessTab,
       ensureHeadlessSession,
       ensureHeadlessTabFor,
       ensureVBrowserPlusSession,
@@ -686,7 +718,7 @@ export default function App() {
     (tabId: string) => {
       browser.selectTab(tabId);
       const target = browser.tabs.find((t) => t.id === tabId);
-      if (target?.proxyMode) {
+      if (target?.proxyMode && target.proxySrc !== 'search') {
         setMode(target.proxyMode);
         if (target.proxyMode === 'browser_plus') {
           vbpCommandRef.current?.selectTab(tabId);
@@ -724,7 +756,12 @@ export default function App() {
         // Release the active tab's headless page (and its engine if it was the last tab for that engine)
         closeOrReleaseHeadlessTab(activeTab.id);
       }
-      if (activeTab.currentUrl && activeTab.proxyMode !== nextMode) {
+      if (
+        activeTab.currentUrl &&
+        activeTab.proxySrc !== 'search' &&
+        !isSearchUrl(activeTab.currentUrl) &&
+        activeTab.proxyMode !== nextMode
+      ) {
         void navigateUnified(activeTab.id, activeTab.currentUrl, {
           targetMode: nextMode,
           pushHistory: false,
@@ -736,6 +773,7 @@ export default function App() {
       activeTab.currentUrl,
       activeTab.id,
       activeTab.proxyMode,
+      activeTab.proxySrc,
       browser,
       closeOrReleaseHeadlessTab,
       navigateUnified,
@@ -775,6 +813,17 @@ export default function App() {
   );
 
   const handleGoBack = useCallback(() => {
+    if (activeTab.proxySrc === 'search') {
+      if (activeTab.historyIndex <= 0) return;
+      const nextIdx = activeTab.historyIndex - 1;
+      const targetUrl = activeTab.historyStack[nextIdx];
+      void navigateUnified(activeTab.id, targetUrl, {
+        targetMode: mode,
+        pushHistory: false,
+        nextHistoryIndex: nextIdx,
+      });
+      return;
+    }
     if (activeTab.proxyMode === 'headless') {
       void runHeadlessHistoryAction(activeTab.id, 'back');
       return;
@@ -783,6 +832,14 @@ export default function App() {
       if (activeTab.historyIndex <= 0) return;
       const nextIdx = activeTab.historyIndex - 1;
       const fallbackUrl = activeTab.historyStack[nextIdx];
+      if (isSearchUrl(fallbackUrl)) {
+        void navigateUnified(activeTab.id, fallbackUrl, {
+          targetMode: mode,
+          pushHistory: false,
+          nextHistoryIndex: nextIdx,
+        });
+        return;
+      }
       browser.applyExternalTabState(activeTab.id, { isLoading: true, error: null });
       vbpCommandRef.current?.back(activeTab.id, fallbackUrl);
       return;
@@ -799,6 +856,22 @@ export default function App() {
   }, [activeTab, browser, mode, navigateUnified, runHeadlessHistoryAction]);
 
   const handleGoForward = useCallback(() => {
+    if (activeTab.proxySrc === 'search') {
+      if (
+        activeTab.historyIndex < 0 ||
+        activeTab.historyIndex >= activeTab.historyStack.length - 1
+      ) {
+        return;
+      }
+      const nextIdx = activeTab.historyIndex + 1;
+      const targetUrl = activeTab.historyStack[nextIdx];
+      void navigateUnified(activeTab.id, targetUrl, {
+        targetMode: mode,
+        pushHistory: false,
+        nextHistoryIndex: nextIdx,
+      });
+      return;
+    }
     if (activeTab.proxyMode === 'headless') {
       void runHeadlessHistoryAction(activeTab.id, 'forward');
       return;
@@ -812,6 +885,14 @@ export default function App() {
       }
       const nextIdx = activeTab.historyIndex + 1;
       const fallbackUrl = activeTab.historyStack[nextIdx];
+      if (isSearchUrl(fallbackUrl)) {
+        void navigateUnified(activeTab.id, fallbackUrl, {
+          targetMode: mode,
+          pushHistory: false,
+          nextHistoryIndex: nextIdx,
+        });
+        return;
+      }
       browser.applyExternalTabState(activeTab.id, { isLoading: true, error: null });
       vbpCommandRef.current?.forward(activeTab.id, fallbackUrl);
       return;
@@ -834,6 +915,13 @@ export default function App() {
 
   const handleReload = useCallback(() => {
     if (!activeTab.currentUrl) return;
+    if (activeTab.proxySrc === 'search' || isSearchUrl(activeTab.currentUrl)) {
+      setSearchReloadKeys((prev) => ({
+        ...prev,
+        [activeTab.id]: (prev[activeTab.id] ?? 0) + 1,
+      }));
+      return;
+    }
     if (activeTab.proxyMode === 'headless') {
       void runHeadlessHistoryAction(activeTab.id, 'reload');
       return;
@@ -1076,6 +1164,34 @@ export default function App() {
     [activeTab.id, browser, mode, navigateUnified]
   );
 
+  const handleSearchNavigate = useCallback(
+    (tabId: string, searchUrl: string) => {
+      void navigateUnified(tabId, searchUrl, {
+        targetMode: mode,
+        pushHistory: true,
+      });
+    },
+    [mode, navigateUnified]
+  );
+
+  const handleOpenSearchResult = useCallback(
+    (tabId: string, url: string, options?: { newTab?: boolean }) => {
+      const targetTabId = options?.newTab ? browser.createNewTab() : tabId;
+      void navigateUnified(targetTabId, url, {
+        targetMode: mode,
+        pushHistory: true,
+      });
+    },
+    [browser, mode, navigateUnified]
+  );
+
+  const handleSearchLoadingChange = useCallback(
+    (tabId: string, isLoading: boolean) => {
+      browser.applyExternalTabState(tabId, { isLoading });
+    },
+    [browser]
+  );
+
   // Keyboard shortcuts for desktop browsing
   useEffect(() => {
     const handleKeyDown = (ev: KeyboardEvent) => {
@@ -1228,11 +1344,11 @@ export default function App() {
         ? Boolean(vpActivated && vpCookieCount > 0)
         : Boolean(vSessionId && vCookieCount > 0);
   const effectiveCanGoBack =
-    activeTab.proxyMode === 'headless'
+    activeTab.proxySrc !== 'search' && activeTab.proxyMode === 'headless'
       ? Boolean(headlessNavHistory[activeTab.id]?.canGoBack)
       : browser.canGoBack;
   const effectiveCanGoForward =
-    activeTab.proxyMode === 'headless'
+    activeTab.proxySrc !== 'search' && activeTab.proxyMode === 'headless'
       ? Boolean(headlessNavHistory[activeTab.id]?.canGoForward)
       : browser.canGoForward;
 
@@ -1240,6 +1356,8 @@ export default function App() {
   const activeWallpaper =
     allWallpapers.find((item) => item.id === wallpaperId) ?? HOME_WALLPAPERS[0];
   const isHome = !activeTab.proxySrc;
+  const isSearchActive = activeTab.proxySrc === 'search' || isSearchUrl(activeTab.currentUrl);
+  const showWallpaper = isHome || isSearchActive;
 
   const handleSelectWallpaper = useCallback(
     (id: string) => {
@@ -1379,7 +1497,7 @@ export default function App() {
             alt=""
             decoding="async"
             referrerPolicy="no-referrer"
-            className={isHome ? 'absolute inset-0 h-full w-full object-cover' : 'hidden'}
+            className={showWallpaper ? 'absolute inset-0 h-full w-full object-cover' : 'hidden'}
             style={{ objectPosition: prevWallpaper.objectPosition }}
           />
         )}
@@ -1391,7 +1509,7 @@ export default function App() {
           fetchPriority="high"
           referrerPolicy="no-referrer"
           className={
-            isHome
+            showWallpaper
               ? `absolute inset-0 h-full w-full object-cover ${prevWallpaper ? 'wallpaper-enter' : ''}`
               : 'hidden'
           }
@@ -1401,7 +1519,9 @@ export default function App() {
           className={`absolute inset-0 transition-opacity duration-500 ${
             isHome
               ? 'bg-gradient-to-r from-black/42 via-black/10 to-transparent'
-              : 'bg-black/60'
+              : isSearchActive
+                ? 'bg-black/26'
+                : 'bg-black/60'
           }`}
         />
         {isHome && (
@@ -1514,6 +1634,11 @@ export default function App() {
             onVbpRequestTokenRefresh={handleVbpRequestTokenRefresh}
             onVbpCookiesCleared={() => setVpCookieCount(0)}
             onVbpError={handleVbpError}
+            searchReloadKeys={searchReloadKeys}
+            onSearchNavigate={handleSearchNavigate}
+            onOpenSearchResult={handleOpenSearchResult}
+            onSearchLoadingChange={handleSearchLoadingChange}
+            onGoHome={handleGoHome}
           />
           <SideDrawer
             isOpen={isDrawerOpen}

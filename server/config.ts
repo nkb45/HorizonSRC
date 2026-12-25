@@ -55,6 +55,9 @@ export interface AppConfig {
   wispTokenRateLimitPerMin: number;
   wispUpgradeRateLimitPerMin: number;
   wispIdleTimeoutMs: number;
+  searxngBaseUrl: string | undefined;
+  searxngInstances: string[];
+  searxngTimeoutMs: number;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -171,6 +174,12 @@ export function loadConfig(): AppConfig {
     wispTokenRateLimitPerMin: parsePositiveInt(process.env.WISP_TOKEN_RATE_LIMIT_PER_MIN, 30),
     wispUpgradeRateLimitPerMin: parsePositiveInt(process.env.WISP_UPGRADE_RATE_LIMIT_PER_MIN, 45),
     wispIdleTimeoutMs: parsePositiveInt(process.env.WISP_IDLE_TIMEOUT_MS, 5 * 60 * 1000),
+    searxngBaseUrl: parseOptionalOrigin(process.env.SEARXNG_BASE_URL),
+    searxngInstances: (process.env.SEARXNG_INSTANCES || '')
+      .split(',')
+      .map((part) => parseOptionalOrigin(part))
+      .filter((origin): origin is string => Boolean(origin)),
+    searxngTimeoutMs: parsePositiveInt(process.env.SEARXNG_TIMEOUT_MS, 8_000),
   };
 }
 

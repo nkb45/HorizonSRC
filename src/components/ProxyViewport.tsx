@@ -17,9 +17,11 @@ import {
   stepTypewriter,
 } from '../core/typewriterPrompt';
 import type { VBrowserPlusConfig, VBrowserPlusSession } from '../core/vbrowserPlusClient';
+import { isSearchUrl, parseSearchUrl } from '../core/urlUtils';
 import { HeadlessDomViewport } from './HeadlessDomViewport';
 import { HeadlessViewport } from './HeadlessViewport';
 import { HomeHelpDialog } from './HomeHelpDialog';
+import { SearchResultsViewport } from './SearchResultsViewport';
 import { type VBrowserPlusHandle, VBrowserPlusViewport } from './VBrowserPlusViewport';
 
 interface ProxyViewportProps {
@@ -76,6 +78,11 @@ interface ProxyViewportProps {
   onVbpRequestTokenRefresh?: () => void;
   onVbpCookiesCleared?: () => void;
   onVbpError?: (tabId: string | undefined, message: string) => void;
+  searchReloadKeys?: Record<string, number>;
+  onSearchNavigate?: (tabId: string, searchUrl: string) => void;
+  onOpenSearchResult?: (tabId: string, url: string, options?: { newTab?: boolean }) => void;
+  onSearchLoadingChange?: (tabId: string, isLoading: boolean) => void;
+  onGoHome?: () => void;
 }
 
 const LOGO_SRC = '/assets/aistudio/1000001548-Photoroom_54767667.png';
@@ -120,6 +127,11 @@ export function ProxyViewport({
   onVbpRequestTokenRefresh,
   onVbpCookiesCleared,
   onVbpError,
+  searchReloadKeys = {},
+  onSearchNavigate,
+  onOpenSearchResult,
+  onSearchLoadingChange,
+  onGoHome,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
   const [isHomeFocused, setIsHomeFocused] = useState(false);
@@ -263,8 +275,8 @@ export function ProxyViewport({
               </div>
               <button
                 type="submit"
-                disabled={!isReady}
-                aria-label="Open URL"
+                disabled={!isReady && !homeUrl.trim()}
+                aria-label="Search or Open URL"
                 title="Go"
                 className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/85 hover:bg-white/16 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 disabled:cursor-not-allowed disabled:opacity-30"
               >
@@ -475,6 +487,24 @@ export function ProxyViewport({
         const isActive = tab.id === activeTab.id;
         if (!tab.proxySrc) return null;
 
+        if (tab.proxySrc === 'search' || isSearchUrl(tab.currentUrl)) {
+          const parsedSearch = parseSearchUrl(tab.currentUrl);
+          if (!parsedSearch) return null;
+          return (
+            <SearchResultsViewport
+              key={`search-${tab.id}`}
+              parsedSearch={parsedSearch}
+              mode={mode}
+              isActive={isActive}
+              reloadKey={searchReloadKeys[tab.id] ?? 0}
+              onSearchNavigate={(searchUrl) => onSearchNavigate?.(tab.id, searchUrl)}
+              onOpenUrl={(url, opts) => onOpenSearchResult?.(tab.id, url, opts)}
+              onLoadingChange={(loading) => onSearchLoadingChange?.(tab.id, loading)}
+              onGoHome={onGoHome}
+            />
+          );
+        }
+
         if (tab.proxyMode === 'headless') {
           const htabId = headlessTabMap[tab.id];
           const tabSessionId = headlessTabSessions[tab.id] ?? headlessSessionId;
@@ -550,7 +580,11 @@ export function ProxyViewport({
         onVbpRequestTokenRefresh &&
         onVbpError && (
           <VBrowserPlusViewport
-            isVisible={!isHomeScreenVisible && activeTab.proxyMode === 'browser_plus'}
+            isVisible={
+              !isHomeScreenVisible &&
+              activeTab.proxySrc !== 'search' &&
+              activeTab.proxyMode === 'browser_plus'
+            }
             activeTabId={activeTab.id}
             proxyOrigin={vbrowserPlusSession.proxyOrigin}
             frameToken={vbrowserPlusSession.frameToken}
