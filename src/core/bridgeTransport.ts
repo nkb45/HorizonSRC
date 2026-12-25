@@ -43,14 +43,3 @@ export function buildGetProxyUrl(
   }
   return `/proxy?${params.toString()}`;
 }
-
-export function buildGetProxyAssetUrl(
-  sessionId: string,
-  encryptedToken: string
-): string {
-  const params = new URLSearchParams({
-    sid: sessionId,
-    u: encryptedToken,
-  });
-  return `/proxy/asset?${params.toString()}`;
-}

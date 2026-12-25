@@ -153,22 +153,6 @@ test('resolveInputToUrlOrSearch routes non-URLs to internal SearXNG search URLs 
     lang: 'en',
   });
 
-  const imagesUrl = buildSearchUrl('tokyo tower', { category: 'images', lang: 'ja' });
-  assert.deepEqual(parseSearchUrl(imagesUrl), {
-    query: 'tokyo tower',
-    page: 1,
-    category: 'images',
-    lang: 'ja',
-  });
-
-  const videosUrl = buildSearchUrl('nature 4k', { page: 3, category: 'videos' });
-  assert.deepEqual(parseSearchUrl(videosUrl), {
-    query: 'nature 4k',
-    page: 3,
-    category: 'videos',
-    lang: 'auto',
-  });
-
   const badJs = resolveInputToUrlOrSearch('javascript:alert(1)');
   assert.equal(badJs.ok, false);
 

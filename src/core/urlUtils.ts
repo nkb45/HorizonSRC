@@ -84,7 +84,7 @@ export interface ClientSearchResolutionResult {
 
 export const SEARCH_URL_PREFIX = 'horizon://search';
 
-export type SearchUrlCategory = 'general' | 'news' | 'images' | 'videos';
+export type SearchUrlCategory = 'general' | 'news';
 export type SearchUrlLang = 'auto' | 'ja' | 'en';
 
 export interface ParsedSearchUrl {
@@ -127,10 +127,7 @@ export function parseSearchUrl(raw: string | null | undefined): ParsedSearchUrl 
   const rawPage = Number.parseInt(params.get('page') || '1', 10);
   const page = Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= 10 ? rawPage : 1;
   const rawCategory = (params.get('category') || 'general').toLowerCase();
-  const category: SearchUrlCategory =
-    rawCategory === 'news' || rawCategory === 'images' || rawCategory === 'videos'
-      ? rawCategory
-      : 'general';
+  const category: SearchUrlCategory = rawCategory === 'news' ? 'news' : 'general';
   const rawLang = (params.get('lang') || 'auto').toLowerCase();
   const lang: SearchUrlLang = rawLang === 'en' || rawLang === 'ja' ? rawLang : 'auto';
   return { query, page, category, lang };

@@ -7,7 +7,7 @@ import { logger } from '../utils/logger.ts';
 import { extractRequestHost, isProxyOriginRequest } from '../vbrowserPlus/originHelper.ts';
 import { SlidingWindowRateLimiter } from '../vbrowserPlus/wispAuth.ts';
 
-export type SearchCategory = 'general' | 'news' | 'images' | 'videos';
+export type SearchCategory = 'general' | 'news';
 export type SearchLang = 'auto' | 'ja' | 'en';
 
 export interface SearchResultItem {
@@ -18,11 +18,6 @@ export interface SearchResultItem {
   snippet: string;
   engines: string[];
   publishedDate: string | null;
-  imgSrc: string | null;
-  thumbnailSrc: string | null;
-  resolution: string | null;
-  duration: string | null;
-  author: string | null;
 }
 
 export interface SearchInfobox {
@@ -128,49 +123,6 @@ function sanitizeResultUrl(raw: unknown): { url: string; displayHost: string; di
   };
 }
 
-function sanitizeMediaUrl(raw: unknown, baseUrl?: string): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) {
-    return null;
-  }
-  let parsed: URL;
-  try {
-    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return null;
-  }
-  if (parsed.username || parsed.password) {
-    return null;
-  }
-  return parsed.toString();
-}
-
-function formatDurationValue(raw: unknown): string | null {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const total = Math.floor(raw);
-    const hrs = Math.floor(total / 3600);
-    const mins = Math.floor((total % 3600) / 60);
-    const secs = total % 60;
-    if (hrs > 0) {
-      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-    }
-    return `${mins}:${String(secs).padStart(2, '0')}`;
-  }
-  if (typeof raw === 'string') {
-    const cleaned = cleanText(raw, 24);
-    return cleaned || null;
-  }
-  return null;
-}
-
-function hasMediaPreview(payload: SearchPayload): boolean {
-  return payload.results.some((r) => Boolean(r.imgSrc || r.thumbnailSrc));
-}
-
 function buildInstanceList(appConfig: AppConfig): string[] {
   const candidates: string[] = [];
   if (appConfig.searxngBaseUrl) {
@@ -266,13 +218,6 @@ function normalizeJsonPayload(
         ? cleanText(item.publishedDate, 40) || null
         : null;
 
-    const imgSrc = sanitizeMediaUrl(item.img_src);
-    const thumbnailSrc =
-      sanitizeMediaUrl(item.thumbnail_src) || sanitizeMediaUrl(item.thumbnail) || null;
-    const resolution = cleanText(item.resolution, 32) || null;
-    const duration = formatDurationValue(item.length ?? item.duration);
-    const author = cleanText(item.author, 64) || null;
-
     seenUrls.add(safeUrl.url);
     results.push({
       title,
@@ -282,11 +227,6 @@ function normalizeJsonPayload(
       snippet,
       engines,
       publishedDate,
-      imgSrc,
-      thumbnailSrc,
-      resolution,
-      duration,
-      author,
     });
     if (results.length >= MAX_RESULTS) break;
   }
@@ -382,16 +322,6 @@ function parseSearxngHtmlResults(
     const rawDate = node.find('time').first().attr('datetime') || node.find('time').first().text();
     const publishedDate = cleanText(rawDate, 40) || null;
 
-    const imgEl = node.find('img.image_thumbnail, img.thumbnail, img').first();
-    const rawThumb = imgEl.attr('data-src') || imgEl.attr('src');
-    const instanceOrigin = `https://${instanceHost}`;
-    const thumbnailSrc = sanitizeMediaUrl(rawThumb, instanceOrigin);
-    const rawFullImg = node.find('a.result-images-source, a').first().attr('data-img-src');
-    const imgSrc = sanitizeMediaUrl(rawFullImg, instanceOrigin) || (category === 'images' ? thumbnailSrc : null);
-    const duration = formatDurationValue(node.find('.length, .duration').first().text());
-    const resolution = cleanText(node.find('.resolution, .img_resolution').first().text(), 32) || null;
-    const author = cleanText(node.find('.author').first().text(), 64) || null;
-
     seenUrls.add(safeUrl.url);
     results.push({
       title,
@@ -401,11 +331,6 @@ function parseSearxngHtmlResults(
       snippet,
       engines,
       publishedDate,
-      imgSrc,
-      thumbnailSrc,
-      resolution,
-      duration,
-      author,
     });
     return undefined;
   });
@@ -530,10 +455,7 @@ export function createSearchRouter(deps: SearchRouterDeps = {}): Router {
     const page = Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= MAX_PAGE ? rawPage : 1;
 
     const rawCategory = typeof req.query.category === 'string' ? req.query.category.toLowerCase() : 'general';
-    const category: SearchCategory =
-      rawCategory === 'news' || rawCategory === 'images' || rawCategory === 'videos'
-        ? rawCategory
-        : 'general';
+    const category: SearchCategory = rawCategory === 'news' ? 'news' : 'general';
 
     const rawLang = typeof req.query.lang === 'string' ? req.query.lang.toLowerCase() : 'auto';
     const lang: SearchLang = rawLang === 'en' || rawLang === 'ja' ? rawLang : 'auto';
@@ -563,8 +485,6 @@ export function createSearchRouter(deps: SearchRouterDeps = {}): Router {
 
     try {
       let lastReason = 'SearXNG returned no usable results.';
-      let fallbackPayload: SearchPayload | null = null;
-      const prefersMedia = category === 'images' || category === 'videos';
 
       for (const baseUrl of instances) {
         if (abortController.signal.aborted) {
@@ -608,11 +528,6 @@ export function createSearchRouter(deps: SearchRouterDeps = {}): Router {
                   lang
                 );
                 if (payload && (payload.results.length > 0 || payload.answers.length > 0 || payload.infobox)) {
-                  if (prefersMedia && !hasMediaPreview(payload)) {
-                    if (!fallbackPayload) fallbackPayload = payload;
-                    lastReason = `${instanceHost} returned no media thumbnails for ${category}.`;
-                    continue;
-                  }
                   setCached(cacheKey, payload);
                   res.json(payload);
                   return;
@@ -634,11 +549,6 @@ export function createSearchRouter(deps: SearchRouterDeps = {}): Router {
                 lang
               );
               if (htmlPayload) {
-                if (prefersMedia && !hasMediaPreview(htmlPayload)) {
-                  if (!fallbackPayload) fallbackPayload = htmlPayload;
-                  lastReason = `${instanceHost} returned no HTML media thumbnails for ${category}.`;
-                  continue;
-                }
                 setCached(cacheKey, htmlPayload);
                 res.json(htmlPayload);
                 return;
@@ -663,12 +573,6 @@ export function createSearchRouter(deps: SearchRouterDeps = {}): Router {
             reason: lastReason,
           });
         }
-      }
-
-      if (fallbackPayload) {
-        setCached(cacheKey, fallbackPayload);
-        res.json(fallbackPayload);
-        return;
       }
 
       logger.warn('search.all_instances_failed', {

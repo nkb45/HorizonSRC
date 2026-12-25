@@ -1638,7 +1638,6 @@ export default function App() {
             onSearchNavigate={handleSearchNavigate}
             onOpenSearchResult={handleOpenSearchResult}
             onSearchLoadingChange={handleSearchLoadingChange}
-            encryptPayload={browser.encryptPayload}
             onGoHome={handleGoHome}
           />
           <SideDrawer

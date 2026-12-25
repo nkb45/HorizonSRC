@@ -1,7 +1,6 @@
 import { AlertCircle, CornerDownLeft, Github, X } from 'lucide-react';
 import { type FormEvent, type MutableRefObject, useEffect, useState } from 'react';
 import {
-  type EncryptPayloadFn,
   getHeadlessEngineLabel,
   type HeadlessEngineId,
   type HeadlessRenderMode,
@@ -83,7 +82,6 @@ interface ProxyViewportProps {
   onSearchNavigate?: (tabId: string, searchUrl: string) => void;
   onOpenSearchResult?: (tabId: string, url: string, options?: { newTab?: boolean }) => void;
   onSearchLoadingChange?: (tabId: string, isLoading: boolean) => void;
-  encryptPayload?: EncryptPayloadFn;
   onGoHome?: () => void;
 }
 
@@ -133,7 +131,6 @@ export function ProxyViewport({
   onSearchNavigate,
   onOpenSearchResult,
   onSearchLoadingChange,
-  encryptPayload,
   onGoHome,
 }: ProxyViewportProps) {
   const [homeUrl, setHomeUrl] = useState('');
@@ -503,8 +500,6 @@ export function ProxyViewport({
               onSearchNavigate={(searchUrl) => onSearchNavigate?.(tab.id, searchUrl)}
               onOpenUrl={(url, opts) => onOpenSearchResult?.(tab.id, url, opts)}
               onLoadingChange={(loading) => onSearchLoadingChange?.(tab.id, loading)}
-              encryptPayload={encryptPayload}
-              isProxyReady={isReady}
               onGoHome={onGoHome}
             />
           );

@@ -61,6 +61,8 @@ interface AddressToolbarProps {
   vbrowserPlusConfig?: VBrowserPlusConfig | null;
 }
 
+const LOGO_SRC = '/assets/aistudio/1000001548-Photoroom_54767667.png';
+
 const iconButtonClass =
   'flex h-[23px] w-[22px] sm:w-[25px] shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-white/65 hover:bg-white/[0.10] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent';
 
@@ -135,6 +137,24 @@ export function AddressToolbar({
           : 'border-white/[0.12] bg-neutral-950/48 shadow-[0_6px_24px_rgba(0,0,0,0.32)] backdrop-blur-2xl backdrop-saturate-150'
       }`}
     >
+      <button
+        type="button"
+        onClick={onGoHome}
+        aria-label="HorizonSRC Home"
+        title="Home"
+        className="flex h-[23px] shrink-0 cursor-pointer items-center rounded-[2px] px-1 transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 sm:px-1.5"
+      >
+        <span className="relative block aspect-[1160/147] w-[76px] overflow-hidden sm:w-[100px]">
+          <img
+            src={LOGO_SRC}
+            alt="HorizonSRC"
+            className="pointer-events-none absolute top-[-162.59%] left-[-36.21%] h-auto w-[172.41%] max-w-none select-none"
+          />
+        </span>
+      </button>
+
+      <span className="mx-0.5 h-3.5 w-px shrink-0 bg-white/[0.12]" aria-hidden="true" />
+
       <nav aria-label="Navigation" className="flex shrink-0 items-center gap-0 sm:gap-0.5">
         <button
           type="button"
