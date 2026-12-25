@@ -84,6 +84,18 @@ function setSafeAttribute(el: Element, name: string, value: string): void {
   }
 }
 
+function canAcceptChildren(node: Node): node is Element | DocumentFragment {
+  return node.nodeType === Node.ELEMENT_NODE || node.nodeType === Node.DOCUMENT_FRAGMENT_NODE;
+}
+
+function canBeAppended(node: Node): boolean {
+  return (
+    node.nodeType === Node.ELEMENT_NODE ||
+    node.nodeType === Node.TEXT_NODE ||
+    node.nodeType === Node.COMMENT_NODE
+  );
+}
+
 export function HeadlessDomViewport({
   sessionId,
   htabId,
@@ -702,7 +714,7 @@ export function HeadlessDomViewport({
       switch (op.op) {
         case 'rm': {
           const target = idToNodeRef.current.get(op.id);
-          if (target?.parentNode) {
+          if (target?.parentNode && target !== doc.documentElement && target !== doc.body) {
             target.parentNode.removeChild(target);
           }
           releaseSubtreeIds(target);
@@ -712,14 +724,21 @@ export function HeadlessDomViewport({
         case 'add': {
           const parent = idToNodeRef.current.get(op.parentId);
           if (!parent) break;
-          const container: Node =
-            op.inShadow && parent instanceof Element && parent.shadowRoot
-              ? parent.shadowRoot
-              : parent;
+          let container: Node;
+          if (op.inShadow) {
+            if (!(parent instanceof Element) || !parent.shadowRoot) break;
+            container = parent.shadowRoot;
+          } else {
+            container = parent;
+          }
+          if (!canAcceptChildren(container)) break;
+          if (op.node.id === op.parentId) break;
           const built = createMirroredNode(doc, op.node);
-          if (!built) break;
+          if (!built || !canBeAppended(built) || built === container || built.contains(container)) {
+            break;
+          }
           const beforeNode = op.beforeId ? idToNodeRef.current.get(op.beforeId) ?? null : null;
-          if (beforeNode && beforeNode.parentNode === container) {
+          if (beforeNode && beforeNode !== built && beforeNode.parentNode === container) {
             container.insertBefore(built, beforeNode);
           } else {
             container.appendChild(built);
@@ -759,14 +778,23 @@ export function HeadlessDomViewport({
         case 'shadow': {
           const target = idToNodeRef.current.get(op.id);
           if (!(target instanceof HTMLElement)) break;
-          const sr = target.shadowRoot ?? target.attachShadow({ mode: 'open' });
+          let sr = target.shadowRoot;
+          if (!sr) {
+            try {
+              sr = target.attachShadow({ mode: 'open' });
+            } catch {
+              break;
+            }
+          }
           for (let i = 0; i < sr.childNodes.length; i += 1) {
             releaseSubtreeIds(sr.childNodes[i]);
           }
           sr.innerHTML = '';
           for (const ch of op.children) {
             const built = createMirroredNode(doc, ch);
-            if (built) sr.appendChild(built);
+            if (built && canBeAppended(built) && built !== sr && !built.contains(sr)) {
+              sr.appendChild(built);
+            }
           }
           break;
         }

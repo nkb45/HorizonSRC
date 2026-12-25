@@ -105,6 +105,7 @@ export interface HeadlessTabHandle {
   domDeltaCount: number;
   domBytesSent: number;
   domCompatNotifiedUrl: string;
+  domEmitChain: Promise<void>;
   screencastFailedLogged: boolean;
 }
 
@@ -1294,6 +1295,7 @@ class HeadlessBrowserManager {
       domDeltaCount: 0,
       domBytesSent: 0,
       domCompatNotifiedUrl: '',
+      domEmitChain: Promise.resolve(),
       screencastFailedLogged: false,
     };
 
@@ -1631,22 +1633,26 @@ class HeadlessBrowserManager {
             return;
           }
           if (msg.kind === 'delta' && msg.payload) {
-            const baseUrl = tab.page.url() || tab.url || 'about:blank';
-            const cleanDelta = sanitizeDomDelta(
-              msg.payload as DomMirrorDelta,
-              baseUrl,
-              session.domResources
-            );
-            const encodedLen = Buffer.byteLength(JSON.stringify(cleanDelta), 'utf8');
-            tab.domDeltaCount += 1;
-            tab.domBytesSent += encodedLen;
-            cleanDelta.stats.deltaCount = tab.domDeltaCount;
-            cleanDelta.stats.bytesSent = tab.domBytesSent;
-            for (const c of tab.domConsumers) {
-              c.onDelta(cleanDelta);
-            }
+            const payload = msg.payload as DomMirrorDelta;
+            tab.domEmitChain = tab.domEmitChain
+              .then(() => {
+                const baseUrl = tab.page.url() || tab.url || 'about:blank';
+                const cleanDelta = sanitizeDomDelta(payload, baseUrl, session.domResources);
+                const encodedLen = Buffer.byteLength(JSON.stringify(cleanDelta), 'utf8');
+                tab.domDeltaCount += 1;
+                tab.domBytesSent += encodedLen;
+                cleanDelta.stats.deltaCount = tab.domDeltaCount;
+                cleanDelta.stats.bytesSent = tab.domBytesSent;
+                for (const c of tab.domConsumers) {
+                  c.onDelta(cleanDelta);
+                }
+              })
+              .catch(() => {});
           } else if (msg.kind === 'snapshot' && msg.payload) {
-            void this.emitSanitizedDomSnapshot(session, tab, msg.payload as DomMirrorSnapshot);
+            const payload = msg.payload as DomMirrorSnapshot;
+            tab.domEmitChain = tab.domEmitChain
+              .then(() => this.emitSanitizedDomSnapshot(session, tab, payload))
+              .catch(() => {});
           }
         });
       } catch {
@@ -1739,7 +1745,12 @@ class HeadlessBrowserManager {
       );
       tab.domMirrorActive = true;
       if (raw && typeof raw === 'object') {
-        await this.emitSanitizedDomSnapshot(session, tab, raw as DomMirrorSnapshot);
+        const snapshot = raw as DomMirrorSnapshot;
+        const chained = tab.domEmitChain
+          .then(() => this.emitSanitizedDomSnapshot(session, tab, snapshot))
+          .catch(() => {});
+        tab.domEmitChain = chained;
+        await chained;
       }
     } catch (err) {
       const entry = this.recordDiagnostic(

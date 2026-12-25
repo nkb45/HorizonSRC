@@ -609,6 +609,7 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1, BASE: 1, OBJECT: 1, EMBED: 1, APPLET: 1 };
 
   var nodeToId = new WeakMap();
+  var prevNodeToId = null;
   var idToNode = new Map();
   var observedRoots = new WeakSet();
   var observers = [];
@@ -637,7 +638,8 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
   function assignId(node) {
     var existing = nodeToId.get(node);
     if (existing) return existing;
-    var id = nextId++;
+    var reused = prevNodeToId ? prevNodeToId.get(node) : 0;
+    var id = reused || nextId++;
     nodeToId.set(node, id);
     idToNode.set(id, node);
     return id;
@@ -648,6 +650,7 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
     var id = nodeToId.get(node);
     if (id) {
       idToNode.delete(id);
+      nodeToId.delete(node);
     }
     if (node.shadowRoot) {
       releaseSubtreeIds(node.shadowRoot);
@@ -829,9 +832,15 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
 
   function buildSnapshot() {
     var t0 = performance.now();
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    pendingOps = [];
+    needsFullReset = false;
+    prevNodeToId = nodeToId;
     idToNode = new Map();
     nodeToId = new WeakMap();
-    nextId = 1;
     stats = {
       nodeCount: 0,
       openShadowCount: 0,
@@ -858,6 +867,7 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
     }
     var bodySnap = document.body ? serializeNode(document.body, budget, 1) : null;
     if (document.head) assignId(document.head);
+    prevNodeToId = null;
 
     stats.nodeCount = budget.count;
     if (budget.truncated) {
@@ -1007,7 +1017,7 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
             if (pTag !== 'STYLE') nextTx = nextTx.slice(0, MAX_TEXT_CHARS) + '…';
           }
           pushOp({ op: 'tx', id: txId, v: nextTx });
-        } else if (target.parentNode) {
+        } else if (target.parentNode && target.parentNode.nodeType === 1) {
           var pId = nodeToId.get(target.parentNode);
           if (pId) {
             var newTx = serializeNode(target, deltaBudget, 0);
@@ -1015,6 +1025,7 @@ export const DOM_MIRROR_INPAGE_SCRIPT = `
           }
         }
       } else if (m.type === 'childList') {
+        if (!hostNode || (hostNode.nodeType !== 1 && hostNode.nodeType !== 11)) continue;
         var parentId = nodeToId.get(hostNode);
         if (!parentId) continue;
         var removed = m.removedNodes;

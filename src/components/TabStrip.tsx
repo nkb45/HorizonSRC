@@ -1,4 +1,4 @@
-import { Loader2, Plus, Search, X } from 'lucide-react';
+import { Plus, Search, X } from 'lucide-react';
 import type { HeadlessRenderMode } from '../core/headlessClient';
 import type { BrowserTab, ProxyMode } from '../core/types';
 
@@ -18,19 +18,44 @@ interface TabStripProps {
 function getTabModeIndicator(
   proxyMode: ProxyMode,
   headlessRenderMode: HeadlessRenderMode
-): { dotClass: string; label: string } {
+): { dotClass: string; iconClass: string; ringClass: string; label: string } {
   if (proxyMode === 'browser') {
-    return { dotClass: 'bg-blue-400', label: 'HrzEngine' };
+    return {
+      dotClass: 'bg-blue-400',
+      iconClass: 'text-blue-400',
+      ringClass: 'border-t-blue-300',
+      label: 'HrzEngine',
+    };
   }
   if (proxyMode === 'browser_plus') {
-    return { dotClass: 'bg-purple-400', label: 'HrzScram' };
+    return {
+      dotClass: 'bg-purple-400',
+      iconClass: 'text-purple-400',
+      ringClass: 'border-t-purple-300',
+      label: 'HrzScram',
+    };
   }
   if (proxyMode === 'headless') {
     return headlessRenderMode === 'screenshot'
-      ? { dotClass: 'bg-yellow-400', label: 'Headless (Screenshot)' }
-      : { dotClass: 'bg-green-400', label: 'Headless (DOM)' };
+      ? {
+          dotClass: 'bg-yellow-400',
+          iconClass: 'text-yellow-400',
+          ringClass: 'border-t-yellow-300',
+          label: 'Headless (Screenshot)',
+        }
+      : {
+          dotClass: 'bg-green-400',
+          iconClass: 'text-green-400',
+          ringClass: 'border-t-green-300',
+          label: 'Headless (DOM)',
+        };
   }
-  return { dotClass: 'bg-white', label: 'HTML' };
+  return {
+    dotClass: 'bg-white',
+    iconClass: 'text-white',
+    ringClass: 'border-t-white',
+    label: 'HTML',
+  };
 }
 
 export function TabStrip({
@@ -56,7 +81,8 @@ export function TabStrip({
       <div className="flex h-full min-w-0 flex-1 items-end gap-1 overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
-          const tabMode = tab.proxyMode ?? mode;
+          const isSearchTab = tab.proxySrc === 'search';
+          const tabMode = isSearchTab ? mode : (tab.proxyMode ?? mode);
           const indicator = getTabModeIndicator(tabMode, headlessRenderMode);
           return (
             <div
@@ -69,24 +95,30 @@ export function TabStrip({
                   : 'mb-[1.5px] h-[19px] rounded-[2px] text-white/68 hover:bg-white/[0.10] hover:text-white'
               }`}
             >
-              {tab.proxySrc === 'search' ? (
-                <Search
-                  className="mr-1.5 h-[9px] w-[9px] shrink-0 text-sky-300"
-                  aria-hidden="true"
-                />
-              ) : (
-                <span
-                  className={`mr-1.5 h-[7px] w-[7px] shrink-0 rounded-full ${indicator.dotClass}`}
-                  title={indicator.label}
-                  aria-hidden="true"
-                />
-              )}
-              {tab.isLoading && (
-                <Loader2
-                  aria-hidden="true"
-                  className="mr-1.5 h-[9px] w-[9px] shrink-0 animate-spin text-white/70"
-                />
-              )}
+              <span
+                className="relative mr-1.5 flex h-[13px] w-[13px] shrink-0 items-center justify-center"
+                title={indicator.label}
+                aria-hidden="true"
+              >
+                {tab.isLoading && (
+                  <span
+                    className={`absolute inset-0 animate-spin rounded-full border-[1.25px] border-white/20 ${indicator.ringClass}`}
+                  />
+                )}
+                {isSearchTab ? (
+                  <Search
+                    className={`shrink-0 transition-all duration-150 ${indicator.iconClass} ${
+                      tab.isLoading ? 'h-[7.5px] w-[7.5px]' : 'h-[10px] w-[10px]'
+                    }`}
+                  />
+                ) : (
+                  <span
+                    className={`shrink-0 rounded-full transition-all duration-150 ${indicator.dotClass} ${
+                      tab.isLoading ? 'h-[5px] w-[5px]' : 'h-[7px] w-[7px]'
+                    }`}
+                  />
+                )}
+              </span>
               <button
                 type="button"
                 role="tab"

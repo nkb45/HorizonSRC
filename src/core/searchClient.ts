@@ -1,4 +1,4 @@
-export type SearchCategory = 'general' | 'news';
+export type SearchCategory = 'general' | 'news' | 'images' | 'videos';
 export type SearchLang = 'auto' | 'ja' | 'en';
 
 export interface SearchResultItem {
@@ -9,6 +9,11 @@ export interface SearchResultItem {
   snippet: string;
   engines: string[];
   publishedDate: string | null;
+  imgSrc?: string | null;
+  thumbnailSrc?: string | null;
+  resolution?: string | null;
+  duration?: string | null;
+  author?: string | null;
 }
 
 export interface SearchInfobox {
@@ -64,7 +69,7 @@ export async function fetchSearxngResults(
     throw new Error(
       body && 'error' in body && typeof body.error === 'string' && body.error
         ? body.error
-        : `検索に失敗しました (${res.status})。`
+        : `Search failed (${res.status}).`
     );
   }
 
